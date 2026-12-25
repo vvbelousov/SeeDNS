@@ -1,0 +1,10 @@
+mode: public
+dns: 127.0.0.1:53053
+ui: 127.0.0.1:53057
+listen:
+  - /ip4/0.0.0.0/udp/53054/quic-v1
+  - /ip4/0.0.0.0/tcp/53054
+doh: https://cloudflare-dns.com/dns-query
+relay: false
+peers: []
+catalog: [cloudflare.com, ietf.org, nic.cz, ripe.net, isc.org]

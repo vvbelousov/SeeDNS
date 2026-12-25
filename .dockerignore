@@ -1,0 +1,7 @@
+.git
+data
+seedns
+seedns.yaml
+.env
+*.key
+dist

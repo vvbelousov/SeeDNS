@@ -1,0 +1,95 @@
+name: SeeDNS
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: 1.26.x
+      - name: Verify modules, style and tests
+        run: |
+          go mod verify
+          test -z "$(gofmt -l *.go)"
+          go vet ./...
+          go test -count=1 -timeout 120s -v ./...
+          docker compose config --quiet
+      - name: Build static binaries
+        run: |
+          mkdir dist
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "dist/seedns-linux-$arch" .
+          done
+          cd dist && sha256sum seedns-* > SHA256SUMS
+      - name: Container smoke test
+        run: |
+          docker build -t seedns:test .
+          docker run -d --name test --network host -v seedns-ci:/data -e SEEDNS_MODE=private -e SEEDNS_DOH=off seedns:test
+          curl --retry 10 --retry-connrefused --retry-delay 1 -fsS localhost:53057/v1/status
+          curl -fsS 127.0.0.1:53057/metrics
+          docker stop test
+          docker logs test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: seedns-linux
+          path: dist/
+      - name: Optional public network observation
+        if: github.event_name == 'push'
+        continue-on-error: true
+        run: |
+          docker run -d --name observation --network host seedns:test
+          sleep 40
+          curl -fsS 127.0.0.1:53057/v1/status
+          docker logs observation
+          docker stop observation
+  publish:
+    needs: verify
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: seedns-linux
+          path: dist
+      - name: Publish multi-platform preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS
+          chmod +x seedns-linux-*
+          cp ../LICENSE .
+          mkdir data
+          cp /etc/ssl/certs/ca-certificates.crt .
+          cat > Dockerfile <<'IMAGE'
+          FROM scratch
+          ARG TARGETARCH
+          LABEL org.opencontainers.image.source="https://github.com/vvbelousov/SeeDNS" org.opencontainers.image.licenses="Apache-2.0"
+          COPY --chown=10001:10001 data /data
+          COPY ca-certificates.crt /etc/ssl/certs/
+          COPY LICENSE /LICENSE
+          COPY seedns-linux-$TARGETARCH /seedns
+          ENV SEEDNS_DATA=/data
+          USER 10001:10001
+          ENTRYPOINT ["/seedns"]
+          IMAGE
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx create --use
+          image=ghcr.io/${GITHUB_REPOSITORY,,}
+          docker buildx build --platform linux/amd64,linux/arm64 -t "$image:edge" -t "$image:sha-$GITHUB_SHA" --push .

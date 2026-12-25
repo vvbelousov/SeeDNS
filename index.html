@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SeeDNS · Local node</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6ef;color:#143933;font:15px system-ui,sans-serif}
+main{width:min(1040px,91vw);margin:auto}header,.row,section,footer{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+header{height:94px;border-bottom:1px solid #c9d6cb}strong{font-size:27px;letter-spacing:-1.6px}
+aside{margin-left:auto;background:#dde6de;border-radius:20px;padding:7px 14px;font-size:13px;font-weight:600}
+h1{font-size:clamp(28px,5vw,47px);letter-spacing:-1.8px;margin:32px 0 10px}
+p,small,dt,footer{color:#486358;line-height:1.55}small{font-size:13px}
+section{margin:24px 0;align-items:stretch}article,.detail{border-radius:16px;background:white;border:1px solid #d5dfd4;padding:22px}
+article{flex:1;min-width:170px}article:first-child{background:#123d34;color:#c5f477}article:first-child small{color:#d2eddf}
+b{display:block;font:500 37px ui-monospace,monospace;letter-spacing:-2px;margin-top:12px}
+dl{display:grid;grid-template-columns:150px 1fr;gap:16px;margin:0}dd{font:14px ui-monospace,monospace;overflow-wrap:anywhere;min-width:0;margin:0}
+footer{padding:20px 4px;font-size:13px}a{color:#19564a}footer span{margin-right:auto}.up{background:#d7f0ab}.down{background:#ffdfbe}
+@media(max-width:620px){dl{grid-template-columns:1fr;gap:8px}article{min-width:135px;padding:14px}small{font-size:12px}b{font-size:30px}dd{margin-bottom:8px}}
+</style>
+<main><header><svg width="41" height="41" viewBox="0 0 44 44" aria-hidden="true"><rect width="44" height="44" rx="14" fill="#143933"/><path d="M5 22Q22 1 39 22Q22 43 5 22Z" fill="#c5f477"/><circle cx="22" cy="22" r="7" fill="#143933"/><circle cx="25" cy="19" r="2" fill="white"/></svg><strong>SeeDNS</strong><aside id="state" role="status">Connecting</aside></header>
+<h1>Local node</h1><p id="caption">Reading local status…</p>
+<section><article><small>Verified records</small><b id="verified">—</b></article><article><small>SeeDNS topic peers</small><b id="peers">—</b></article><article><small>DHT routing peers</small><b id="routes">—</b></article><article><small>Peer imports</small><b id="imports">—</b></article></section>
+<div class="detail"><dl><dt>DNS endpoint</dt><dd id="dns"></dd><dt>Last peer snapshot</dt><dd id="last"></dd><dt>Peer ID</dt><dd id="id"></dd><dt>Listen addresses</dt><dd id="addr"></dd></dl></div>
+<footer><span id="v"></span><a href="/v1/status">JSON</a><a href="/metrics">Prometheus</a></footer></main>
+<script>
+const put=(id,v)=>document.getElementById(id).textContent=v
+async function refresh(){
+const state=document.getElementById('state')
+try{
+ const res=await fetch('/v1/status',{signal:AbortSignal.timeout(3500)})
+ if(!res.ok)throw Error()
+ const n=await res.json()
+ put('state','● '+n.mode+' · running');state.className='up'
+ put('verified',n.verified+'/'+n.catalog);put('peers',n.topicPeers);put('routes',n.routing);put('imports',n.imports)
+ put('dns',n.dns);put('id',n.id);put('last',n.lastSnapshot.startsWith('0001')?'No snapshots received':new Date(n.lastSnapshot).toLocaleString())
+ put('addr',(n.addresses||[]).map(a=>a.split('/p2p/')[0]).join('   ')||'No addresses')
+ put('v','SeeDNS '+n.version+' · '+new Date().toLocaleTimeString())
+ put('caption',n.topicPeers?'Peer snapshots carry signed DNS data. Private lookups stay outside the mesh.':'Looking for SeeDNS peers. DHT routing peers are not DNS providers.')
+}catch{put('state','● Connection lost');state.className='down';put('caption','Showing the last known status.')}
+setTimeout(refresh,5000)}
+refresh()
+</script></html>

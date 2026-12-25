@@ -1,0 +1,17 @@
+services:
+  seedns:
+    build: .
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - state:/data
+    environment:
+      SEEDNS_MODE: ${SEEDNS_MODE:-public}
+      SEEDNS_DOH: ${SEEDNS_DOH:-https://cloudflare-dns.com/dns-query}
+      SEEDNS_PEERS: ${SEEDNS_PEERS:-}
+      GOMEMLIMIT: 384MiB
+volumes:
+  state:

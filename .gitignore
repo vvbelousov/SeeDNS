@@ -1,0 +1,7 @@
+/seedns
+/dist/
+/data/
+/seedns.yaml
+*.key
+*.test
+.env
