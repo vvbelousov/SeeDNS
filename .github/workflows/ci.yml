@@ -33,21 +33,35 @@ jobs:
           cd dist && sha256sum seedns-* > SHA256SUMS
       - name: Container smoke test
         run: |
-          docker build -t seedns:test .
+          mkdir -p dist/rootfs/data
+          touch dist/rootfs/data/.seedns
+          cp /etc/ssl/certs/ca-certificates.crt LICENSE dist/
+          docker build -t seedns:test -f Dockerfile.dist dist
+          trap 'docker logs test || true' EXIT
           docker run -d --name test --network host -v seedns-ci:/data -e SEEDNS_MODE=private -e SEEDNS_DOH=off seedns:test
           curl --retry 10 --retry-connrefused --retry-delay 1 -fsS localhost:53057/v1/status
           curl -fsS 127.0.0.1:53057/metrics
           docker stop test
+          trap - EXIT
           docker logs test
       - uses: actions/upload-artifact@v4
         with:
           name: seedns-linux
-          path: dist/
+          path: |
+            dist/seedns-linux-*
+            dist/SHA256SUMS
+      - name: Check Compose build from source
+        run: |
+          docker compose build
+          SEEDNS_DOH=off SEEDNS_MODE=private docker compose up -d --no-build
+          trap 'docker compose logs; docker compose down' EXIT
+          curl --retry 10 --retry-connrefused --retry-delay 1 -fsS 127.0.0.1:53057/v1/status
       - name: Optional public network observation
         if: github.event_name == 'push'
         continue-on-error: true
         run: |
           docker run -d --name observation --network host seedns:test
+          trap 'docker logs observation || true' EXIT
           sleep 40
           curl -fsS 127.0.0.1:53057/v1/status
           docker logs observation
@@ -75,20 +89,10 @@ jobs:
           sha256sum -c SHA256SUMS
           chmod +x seedns-linux-*
           cp ../LICENSE .
-          mkdir data
+          mkdir -p rootfs/data
+          touch rootfs/data/.seedns
           cp /etc/ssl/certs/ca-certificates.crt .
-          cat > Dockerfile <<'IMAGE'
-          FROM scratch
-          ARG TARGETARCH
-          LABEL org.opencontainers.image.source="https://github.com/vvbelousov/SeeDNS" org.opencontainers.image.licenses="Apache-2.0"
-          COPY --chown=10001:10001 data /data
-          COPY ca-certificates.crt /etc/ssl/certs/
-          COPY LICENSE /LICENSE
-          COPY seedns-linux-$TARGETARCH /seedns
-          ENV SEEDNS_DATA=/data
-          USER 10001:10001
-          ENTRYPOINT ["/seedns"]
-          IMAGE
+          cp ../Dockerfile.dist Dockerfile
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker buildx create --use
           image=ghcr.io/${GITHUB_REPOSITORY,,}

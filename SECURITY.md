@@ -1,0 +1,9 @@
+# SeeDNS preview security model
+
+Public mode joins a public libp2p rendezvous. Other participants can learn the IP, stable peer ID, topic membership, presence and configured shared records. This is not an anonymity service. DoH providers see requests. Keep private zones on another resolver. Protect the data directory including backups. The optional relay consumes network resources and should be enabled only with the operator's consent.
+
+Every public snapshot is bounded to 512 KiB plus a signature. The receiver requests a fresh Ed25519 signature over a protocol-specific context, a random nonce and the wire payload. Transport identity is not a DNS trust anchor. Only configured DNSSEC positive A and AAAA sets are accepted. Each delegation must have a signed DS and matching DNSKEY set. Keys and RRSIGs are verified with miekg/dns using the built-in [IANA root trust anchors](https://www.iana.org/dnssec/files). Review keys at each release. There is no automatic trust-anchor rollover. The preview does not implement a general-purpose recursive validator or denial-of-existence validation.
+
+A shorter peer expiration is respected. The receiver bounds lifetime by TTLs, original TTLs, signature validity and a one-hour cap. A malicious source can replay still-signed data within its signature validity. A valid signature does not establish freshness beyond that, location suitability or address reachability. Peers can withhold data, eclipse a node or create resource pressure. No Sybil resistance or global consensus is claimed. Private mode restricts libp2p peers but does not disable DoH by itself.
+
+The backend accepts local DNS requests only. No administration write operations are exposed. Avoid forwarding local ports to untrusted clients. This software has not been independently audited. Please report security concerns privately to the maintainers without posting keys or domain histories in public issues.

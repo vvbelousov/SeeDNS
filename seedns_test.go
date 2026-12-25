@@ -75,8 +75,11 @@ func TestProof(t *testing.T) {
 }
 
 func labNode(t *testing.T, root []*dns.DS, transport string) (*mesh, *resolver) {
+	return labCatalog(t, root, transport, []string{"example.test."}, "off")
+}
+func labCatalog(t *testing.T, root []*dns.DS, transport string, catalog []string, upstream string) (*mesh, *resolver) {
 	t.Helper()
-	c := Config{Mode: "public", lab: true, Data: t.TempDir(), DoH: "off", Catalog: []string{"example.test."}, Listen: []string{"/ip4/127.0.0.1/" + transport}}
+	c := Config{Mode: "public", lab: true, Data: t.TempDir(), DoH: upstream, Catalog: catalog, Listen: []string{"/ip4/127.0.0.1/" + transport}}
 	db, e := pebble.Open(filepath.Join(c.Data, "catalog"), &pebble.Options{})
 	if e != nil {
 		t.Fatal(e)
