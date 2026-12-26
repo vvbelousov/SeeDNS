@@ -64,6 +64,7 @@ func (g gate) InterceptSecured(_ network.Direction, id peer.ID, _ network.ConnMu
 func (g gate) InterceptUpgraded(network.Conn) (bool, control.DisconnectReason) { return true, 0 }
 
 type mesh struct {
+	routes                               routes
 	h                                    host.Host
 	router                               *dht.IpfsDHT
 	disc                                 *routing.RoutingDiscovery
@@ -197,6 +198,9 @@ func startMesh(parent context.Context, c Config, r *resolver) (*mesh, error) {
 	}
 	m.h.SetStreamHandler(streamID, m.handle)
 	m.h.SetStreamHandler(deltaID, m.handle)
+	if r.cfg.Sharing != "off" {
+		m.startExchange(ctx)
+	}
 	m.run(func() { m.monitor(ctx) })
 	if !g.lab {
 		m.run(func() { r.probe(ctx) })
@@ -340,7 +344,10 @@ func (m *mesh) refresh(ctx context.Context) {
 		}
 	}
 }
-func (m *mesh) pull(parent context.Context, p peer.AddrInfo) (result error) {
+func (m *mesh) pull(parent context.Context, p peer.AddrInfo) error {
+	return m.request(parent, p, allBuckets)
+}
+func (m *mesh) request(parent context.Context, p peer.AddrInfo, group byte) (result error) {
 	start := time.Now()
 	m.attempts.Add(1)
 	defer func() {
@@ -353,18 +360,25 @@ func (m *mesh) pull(parent context.Context, p peer.AddrInfo) (result error) {
 	if err := m.h.Connect(ctx, p); err != nil {
 		return err
 	}
-	s, err := m.h.NewStream(ctx, p.ID, deltaID, streamID)
+	protocols := []protocol.ID{deltaID, streamID}
+	if group != allBuckets {
+		protocols = []protocol.ID{bucketID}
+	}
+	s, err := m.h.NewStream(ctx, p.ID, protocols...)
 	if err != nil {
 		return err
 	}
 	defer s.Close()
-	_ = s.SetDeadline(time.Now().Add(8 * time.Second))
+	defer setRequestDeadline(ctx, s)()
 	nonce := make([]byte, 32)
 	if _, err = rand.Read(nonce); err != nil {
 		return err
 	}
-	if s.Protocol() == deltaID {
-		b := m.inventory()
+	if s.Protocol() == bucketID {
+		nonce = append(nonce, group)
+	}
+	if s.Protocol() == deltaID || s.Protocol() == bucketID {
+		b := m.inventoryFor(group)
 		nonce = append(nonce, b[:]...)
 	}
 	if err = writeLimited(ctx, s, nonce, m.upload); err != nil {
@@ -392,16 +406,19 @@ func (m *mesh) pull(parent context.Context, p peer.AddrInfo) (result error) {
 	accepted := 0
 	seen := map[string]bool{}
 	for _, b := range entries {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		var item Proof
 		if len(b) > maxProof || json.Unmarshal(b, &item) != nil {
 			continue
 		}
 		k := key(item.Name, item.Type)
-		if seen[k] {
+		if seen[k] || group != allBuckets && bucket(k) != group {
 			continue
 		}
 		seen[k] = true
-		if s.Protocol() == deltaID && len(item.Chain) == 0 {
+		if s.Protocol() != streamID && len(item.Chain) == 0 {
 			var a attestation
 			if json.Unmarshal(b, &a) == nil {
 				m.resolver.trust.observe(p.ID, a)

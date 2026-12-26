@@ -14,7 +14,14 @@ doh: https://cloudflare-dns.com/dns-query
 #   - https://dns.google/dns-query
 #   - tls://dns.quad9.net:853
 
-# Public inventory only. Never include a private zone.
+# community imports and relays verified public sets. popular additionally
+# contributes eligible, frequently requested names. off uses the static list only.
+sharing: community
+min_hits: 3
+exclude: []
+# exclude: [corp.example.org, private.example.net]
+
+# Optional permanent seeds. Set catalog: [] for pure discovery.
 catalog: [cloudflare.com, ietf.org, nic.cz, ripe.net, isc.org]
 types: [A, AAAA]
 # types: [A, AAAA, CNAME, MX, TXT, NS, SRV, HTTPS, SVCB, DNSKEY, DS]
@@ -39,3 +46,5 @@ resources:
 #   domains: [unsigned.example]
 #   publishers: [REPLACE_WITH_FIRST_PEER_ID, REPLACE_WITH_SECOND_PEER_ID]
 #   threshold: 2
+#   dynamic: true          # receiver, requires two or more pinned signers
+#   publish_unsigned: true # publisher, requires sharing: popular

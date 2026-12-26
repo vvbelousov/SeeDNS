@@ -76,9 +76,11 @@ func (r *Resources) defaults() error {
 }
 
 type Trust struct {
-	Publishers []string `yaml:"publishers"`
-	Threshold  int      `yaml:"threshold"`
-	Domains    []string `yaml:"domains"`
+	Dynamic         bool     `yaml:"dynamic"`
+	PublishUnsigned bool     `yaml:"publish_unsigned"`
+	Publishers      []string `yaml:"publishers"`
+	Threshold       int      `yaml:"threshold"`
+	Domains         []string `yaml:"domains"`
 }
 
 var portable = map[uint16]bool{dns.TypeA: true, dns.TypeAAAA: true, dns.TypeMX: true, dns.TypeTXT: true, dns.TypeNS: true, dns.TypeSRV: true, dns.TypeCNAME: true, dns.TypeHTTPS: true, dns.TypeSVCB: true, dns.TypeDS: true, dns.TypeDNSKEY: true}
@@ -178,6 +180,9 @@ func (c *Config) validate() error {
 			return fmt.Errorf("upstreams require https:// or tls://")
 		}
 	}
+	if err := c.sharingDefaults(); err != nil {
+		return err
+	}
 	f := map[string]string{}
 	for z, addr := range c.Forward {
 		n, e := domain(z)
@@ -197,7 +202,7 @@ func (c *Config) validate() error {
 	for _, names := range [][]string{c.Catalog, c.Trust.Domains} {
 		for i, n := range names {
 			name, e := domain(n)
-			if e != nil || special(name) || c.local(name) != "" || seen[name] {
+			if e != nil || special(name) || c.local(name) != "" || c.excluded(name) || seen[name] {
 				return fmt.Errorf("invalid, duplicate or private catalog name %q", n)
 			}
 			seen[name] = true
@@ -222,8 +227,17 @@ func (c *Config) validate() error {
 		}
 		ids[id] = true
 	}
-	if len(ids) == 0 && c.Trust.Threshold != 0 || len(ids) > 16 || len(ids) > 0 && (c.Trust.Threshold < 1 || c.Trust.Threshold > len(ids) || len(c.Trust.Domains) == 0) {
+	if len(ids) == 0 && c.Trust.Threshold != 0 || len(ids) > 16 || len(ids) > 0 && (c.Trust.Threshold < 1 || c.Trust.Threshold > len(ids) || len(c.Trust.Domains) == 0 && !c.Trust.Dynamic) {
 		return fmt.Errorf("trust needs domains, 1..16 distinct publishers and explicit threshold")
+	}
+	if c.Trust.Dynamic && c.Trust.Threshold < 2 {
+		return fmt.Errorf("trust.dynamic requires at least two distinct pinned publishers and threshold >= 2")
+	}
+	if c.Trust.PublishUnsigned && c.Sharing != "popular" {
+		return fmt.Errorf("trust.publish_unsigned requires sharing: popular")
+	}
+	if c.Trust.Dynamic && c.Sharing == "off" {
+		return fmt.Errorf("trust.dynamic requires dynamic exchange")
 	}
 	return nil
 }
@@ -248,6 +262,9 @@ func (c Config) allow(addr net.Addr) bool {
 	return false
 }
 func override(c *Config) {
+	if s := os.Getenv("SEEDNS_SHARING"); s != "" {
+		c.Sharing = s
+	}
 	if _, ok := os.LookupEnv("SEEDNS_DOH"); ok {
 		c.Upstreams = nil
 	}

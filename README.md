@@ -6,7 +6,7 @@
 
 SeeDNS is an early Go implementation of a cooperative DNS cache. One executable, one container. It uses standard domain names. Start without an account, a list of trusted certificates or a hosted SeeDNS coordinator.
 
-**0.2.0 preview** exchanges only explicitly configured public data. The default catalog requests ten A/AAAA sets from five zones. Local DNS can look up arbitrary names through encrypted upstreams. Coverage varies with signatures, TTLs and available peers. This is experimental software.
+**0.3.0 preview** learns new DNSSEC records from the mesh and can publish popular names with explicit opt-in. The default catalog requests ten A/AAAA sets from five zones. Local DNS can look up arbitrary names through encrypted upstreams. Coverage varies with signatures, TTLs and available peers. This is experimental software.
 
 ## Run on Linux
 
@@ -36,9 +36,50 @@ Use one method at a time. Host networking keeps the local DNS and dashboard on l
 | 0.0.0.0:53054 UDP/TCP | QUIC v1 and TCP libp2p, no DNS recursion |
 | 127.0.0.1:53057 | [Dashboard](http://127.0.0.1:53057/), /healthz, /v1/status, /metrics |
 
+## Dynamic exchange in 0.3.0
+
+The catalog now pins names for recurring warmup. With `catalog: []` a new node can bootstrap entirely from available peers. Offline coverage depends on reachable providers and unexpired data.
+
+| sharing | Behavior |
+|---|---|
+| community (default) | Find and relay verified public peer data. Do not originate new names from client queries |
+| popular | Additionally contribute eligible, frequently requested A/AAAA records |
+| off | Retain static catalog exchange only. Disable dynamic imports and group lookup |
+
+On eligible cache misses the node first asks neighbors for a group of records. Public nodes can also discover providers of that group via Kademlia. The peer search budget is 200 ms with upstreams or 2.5 seconds without them. Group requests are coalesced and rate limited. Provider advertisements can outlive the DNS answers. A miss falls back to the encrypted resolver pool or SERVFAIL.
+
+### Try a new name across three hosts
+
+Only enable contribution where publishing popular names from all clients is acceptable. On the first host run
+
+```sh
+SEEDNS_SHARING=popular docker compose up -d --build
+for i in 1 2 3; do dig @127.0.0.1 -p 53053 www.cloudflare.com A +dnssec; done
+sleep 6
+docker compose exec seedns /seedns cache stats
+```
+
+Use a direct signed answer outside the current shared cache. Check for AD and an increase in `dynamic.promotions`. By default `min_hits: 3` counts requests for a name and type over a ten-minute window, including cache hits. One client can reach this threshold. Every five seconds the node processes a bounded batch of candidates. Only registrable public domains and their www hosts qualify. All links in a contributed alias chain must meet that rule. Recently popular dynamic sets can refresh with at most 30 seconds remaining. Expired sets are never served.
+
+On a second host with a fresh volume, run the following. A third node can bootstrap from either host. Peers need direct or relayed connectivity.
+
+```sh
+SEEDNS_DOH=off docker compose up -d --build
+docker compose exec seedns /seedns doctor
+dig @127.0.0.1 -p 53053 www.cloudflare.com A +dnssec
+docker compose exec seedns /seedns cache stats
+```
+
+Check `imports`, `cache.dynamic.active` and `statistics.p2p` in /v1/status. Background bootstrap can populate the cache before a lookup, leaving the on-demand counter `cache.dynamic.hits` at zero. The verified/catalog ratio covers pinned records only. Use sharing in YAML or SEEDNS_SHARING in .env to persist a choice. Recreate without overrides to restore defaults.
+
+**Privacy.** Discovery uses one of 32 groups. A contacted peer also sees a filter of public versions. Group, timing and IP can narrow the possible names. Contributed records contain full names and can be copied. Configure private suffixes in `exclude` before first use, e.g. `exclude: [corp.example.org, private.example.net]`. This suppresses dynamic P2P exchange. Use `forward` to prevent private names going to public DNS. Never put private data in catalog or trust.domains.
+
+**Unsigned A/AAAA.** To originate observations dynamically, enable both `sharing: popular` and `trust.publish_unsigned: true`. To consume observations outside trust.domains, set `trust.dynamic: true`, pin independent publisher IDs in `trust.publishers` and choose `trust.threshold` of at least two. Only identical IP sets signed directly by distinct pinned peers count. Different CDN answers may prevent agreement. The fallback stays in memory, never sets AD and cannot be forwarded by the recipient. This grants broad authority over eligible names when the upstream is unavailable. It is disabled by default.
+
+
 ## Upgrade and diagnostics
 
-From an existing checkout run `git pull --ff-only && docker compose up -d --build`. Keep the volume. A 0.1 peer still gets classic A/AAAA snapshots. Two 0.2 peers prefer signed incremental snapshots. Keep the system clock synchronized.
+From an existing checkout run `git pull --ff-only && docker compose up -d --build`. Keep the volume. Existing configurations enable community exchange on upgrade. Set SEEDNS_SHARING=off to retain the 0.2 static policy. No identity reset is needed. Group lookups require 0.3 peers. Keep the system clock synchronized.
 
 ```sh
 docker compose exec seedns /seedns version
@@ -51,7 +92,7 @@ docker compose exec seedns /seedns cache stats
 
 With docker run, use `docker exec seedns /seedns doctor`. The doctor checks both listeners using intentionally refused queries and prints observed reachability, upstream health and snapshot progress. It does not test inbound connectivity from the Internet. `cache flush` explicitly clears both DNS caches and votes through the local data directory. Identity, peers and statistics survive. In-flight lookups and background refresh can refill the cache immediately.
 
-The public network uses libp2p Kademlia discovery, QUIC/TCP, AutoNAT, optional relay volunteers and hole punching. No SeeDNS account is required. A pair behind restrictive NAT can remain disconnected without reachable peers or relay capacity. Enable `relay: true` only on a willing, reachable host with a suitable bandwidth budget. The node reannounces when its relay addresses change. Public peers can see identity, address and the public inventory. GossipSub carries refresh hints. User lookups stay outside P2P.
+The public network uses libp2p Kademlia discovery, QUIC/TCP, AutoNAT, optional relay volunteers and hole punching. No SeeDNS account is required. A pair behind restrictive NAT can remain disconnected without reachable peers or relay capacity. Enable `relay: true` only on a willing, reachable host with a suitable bandwidth budget. The node reannounces when its relay addresses change. Public peers can see identity, address and the public inventory. GossipSub carries refresh hints. No raw client query is sent to peers.
 
 | Dashboard / GET /v1/status | Interpretation |
 |---|---|
@@ -59,7 +100,7 @@ The public network uses libp2p Kademlia discovery, QUIC/TCP, AutoNAT, optional r
 | network.direct / relayed | Current best paths to known snapshot peers. The graph shows up to 12 immediate neighbors |
 | lastSnapshot / imports | Last authenticated response, even an empty one / newer DNSSEC records accepted from peers since startup |
 | firstSnapshotMs / firstImportMs | Time from startup, -1 while pending |
-| verified / catalog | Fresh signed sets from any source / configured target count |
+| verified / catalog | Fresh pinned sets / configured target count |
 | online / degraded | Healthy upstream with / without a connected peer and a snapshot within 150 seconds |
 | mesh-only / isolated | No healthy upstream, with / without recent connected mesh exchange |
 
@@ -69,12 +110,12 @@ The dashboard stores query counts, hits, peer answers, latency sums and errors i
 
 ## Configuration
 
-Copy [seedns.example.yaml](seedns.example.yaml) to seedns.yaml and run `SEEDNS_CONFIG_FILE=./seedns.yaml docker compose up -d --force-recreate`. The default Compose mount uses the example. With docker run add `-v "$PWD/seedns.yaml:/config.yaml:ro" -e SEEDNS_CONFIG=/config.yaml`. The binary checks SEEDNS_CONFIG or an optional seedns.yaml. Environment settings take precedence. Supported overrides include SEEDNS_MODE, SEEDNS_PEERS, SEEDNS_DATA, SEEDNS_UI, SEEDNS_DNS, SEEDNS_DOH, SEEDNS_UPSTREAMS and SEEDNS_PROFILE.
+Copy [seedns.example.yaml](seedns.example.yaml) to seedns.yaml and run `SEEDNS_CONFIG_FILE=./seedns.yaml docker compose up -d --force-recreate`. The default Compose mount uses the example. With docker run add `-v "$PWD/seedns.yaml:/config.yaml:ro" -e SEEDNS_CONFIG=/config.yaml`. The binary checks SEEDNS_CONFIG or an optional seedns.yaml. Environment settings take precedence. Supported overrides include SEEDNS_MODE, SEEDNS_PEERS, SEEDNS_DATA, SEEDNS_UI, SEEDNS_DNS, SEEDNS_DOH, SEEDNS_UPSTREAMS, SEEDNS_SHARING and SEEDNS_PROFILE.
 
 - The default is Cloudflare DoH. Enable multiple HTTPS or TLS providers explicitly. Each receives periodic root NS probes and may receive queries. Fast healthy providers are preferred with sequential failover. SEEDNS_DOH overrides YAML upstreams. SEEDNS_UPSTREAMS takes a comma-separated list. Setting doh or SEEDNS_DOH to off disables public DNS upstreams including probes. Local forwarding and public P2P discovery remain independent.
 - For a closed network use mode private on both ends. Start with empty peers, read the IDs and set SEEDNS_PEERS on each to the other node's multiaddr, e.g. /ip4/10.77.0.2/tcp/53054/p2p/PEER_ID. Recreate both. Use separate volumes for distinct networks. Disable upstreams separately for isolation.
 - Additional lan listeners require a private address and explicit RFC1918/ULA client acl. No wildcard DNS binds. Configure forward zones with private or loopback IP:port. The longest suffix wins. Local UDP retries over TCP on truncation. Local failures never fall back to a public resolver. Configure all private zones including reverse zones. Public A/AAAA and SVCB/HTTPS address hints are filtered for private and other special destinations. Keep firewall rules in place.
-- catalog and types define public RRsets. The former 16-name limit is replaced by a profile budget. The daemon checks exact positive chains including signed host names and CNAME links. Supported types are in the example. On-demand names and key material stay in memory. An offline alias needs the full chain and target in the catalog. No general denial, wildcard or unsigned DNSSEC proof. The AD flag requires local validation and a client's DO or AD. Unsupported responses depend on upstream validation.
+- catalog and types define public RRsets. The former 16-name limit is replaced by a profile budget. The daemon checks exact positive chains including signed host names and CNAME links. Supported types are in the example. Private answers stay in memory. An offline alias needs the full chain and target in the shared cache. No general denial, wildcard or unsigned DNSSEC proof. The AD flag requires local validation and a client's DO or AD. Unsupported responses depend on upstream validation.
 - Optional trust.domains lists explicitly public unsigned A/AAAA names. Publishers configure only these domains. Consumers list the same domains and pin distinct publisher peer IDs with an explicit threshold, preferably at least two. Arrange connectivity separately. Only matching directly signed observations count. The fallback is memory-only, capped at five minutes, never relayed and never sets AD. Each publisher is a trust decision. See [SECURITY.md](SECURITY.md).
 
 | resources.profile | Go memory target | DB budget | SeeDNS peers | Snapshot up/down |

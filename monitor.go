@@ -4,6 +4,7 @@ import (
 	"context"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/event"
@@ -154,8 +155,8 @@ func (m *mesh) status() map[string]any {
 	m.lock.Unlock()
 	verified := 0
 	r.mu.RLock()
-	for _, e := range r.shared {
-		if e.until > time.Now().Unix() {
+	for k, e := range r.shared {
+		if r.allowed[k] && e.until > time.Now().Unix() {
 			verified++
 		}
 	}
@@ -197,7 +198,18 @@ func (m *mesh) status() map[string]any {
 	return map[string]any{"version": version, "state": state, "uptime": int64(time.Since(m.started).Seconds()), "imports": r.importCount.Load(), "mode": m.config.Mode, "id": m.h.ID().String(), "addresses": addrs, "routing": m.router.RoutingTable().Size(), "neighbors": known, "topicPeers": len(m.topic.ListPeers()), "lastSnapshot": last, "verified": verified, "catalog": len(r.allowed), "dns": m.config.DNS, "lan": m.config.LAN, "peers": peers, "network": netStats, "upstreams": up, "cache": r.cacheStatus(), "statistics": r.stats.summary(), "resources": m.config.Resources}
 }
 func (m *mesh) metrics(reg *prometheus.Registry) {
+	for name, counter := range map[string]*atomic.Uint64{
+		"bucket_lookups":       &m.resolver.exchange.lookups,
+		"bucket_hits":          &m.resolver.exchange.hits,
+		"bucket_searches":      &m.resolver.exchange.searches,
+		"bucket_announcements": &m.resolver.exchange.announcements,
+		"dynamic_promotions":   &m.resolver.exchange.promotions,
+		"dynamic_refreshes":    &m.resolver.exchange.refreshes,
+	} {
+		reg.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "seedns_" + name + "_total", Help: "SeeDNS " + name}, func() float64 { return float64(counter.Load()) }))
+	}
 	gauges := map[string]func() float64{
+		"dynamic_entries":        func() float64 { return float64(m.resolver.dynamicStats()["active"].(int)) },
 		"dht_peers":              func() float64 { return float64(m.router.RoutingTable().Size()) },
 		"topic_peers":            func() float64 { return float64(len(m.topic.ListPeers())) },
 		"direct_peers":           func() float64 { _, n, _ := m.peers(); return float64(n) },

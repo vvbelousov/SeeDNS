@@ -131,9 +131,10 @@ func (s *statistics) summary() map[string]any {
 	return map[string]any{"queries": s.total.Queries, "hits": s.total.Hits, "failed": s.total.Failed, "hitRatio": float64(s.total.Hits) / n, "p2p": s.total.P2P, "rejected": s.rejected.Load(), "bogus": s.bogus.Load(), "avgMs": float64(s.total.Micros) / n / 1000, "p95Ms": pct(.95), "p99Ms": pct(.99), "sources": counts, "history": h}
 }
 func (r *resolver) cacheStatus() map[string]any {
+	dynamic := r.dynamicStats()
 	counts := map[string]int{"SECURE": 0, "LOCAL": 0, "TRUSTED": 0, "UNVERIFIED": 0, "STALE": 0}
 	now := time.Now().Unix()
-	for k := range r.trust.allowed {
+	for _, k := range r.trust.keys() {
 		if r.trust.lookup(k).until > now {
 			counts["TRUSTED"]++
 		}
@@ -157,17 +158,26 @@ func (r *resolver) cacheStatus() map[string]any {
 			}
 		}
 	}
-	return map[string]any{"validationPackets": material, "levels": counts, "bogusRejected": r.stats.bogus.Load(), "entries": len(r.private) + len(r.shared) + counts["TRUSTED"] - counts["STALE"] - material, "packetBytes": r.bytes, "dbBytes": r.db.Metrics().DiskSpaceUsage()}
+	return map[string]any{"dynamic": dynamic, "validationPackets": material, "levels": counts, "bogusRejected": r.stats.bogus.Load(), "entries": len(r.private) + len(r.shared) + counts["TRUSTED"] - counts["STALE"] - material, "packetBytes": r.bytes, "dbBytes": r.db.Metrics().DiskSpaceUsage()}
 }
 func (r *resolver) flush() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if e := r.db.DeleteRange([]byte("proof/"), []byte("proof0"), pebble.Sync); e != nil {
+	batch := r.db.NewBatch()
+	defer batch.Close()
+	for _, prefix := range []string{"proof", "dynamic"} {
+		if e := batch.DeleteRange([]byte(prefix+"/"), []byte(prefix+"0"), nil); e != nil {
+			return e
+		}
+	}
+	if e := batch.Commit(pebble.Sync); e != nil {
 		return e
 	}
 	clear(r.private)
 	clear(r.shared)
 	clear(r.hot)
+	clear(r.pending)
+	clear(r.interests)
 	r.bytes = 0
 	r.trust.Lock()
 	clear(r.trust.local)

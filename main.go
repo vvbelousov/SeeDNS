@@ -24,7 +24,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const version = "0.2.0"
+const version = "0.3.0"
 
 //go:embed index.html
 var page []byte
@@ -44,6 +44,9 @@ type Config struct {
 	Forward   map[string]string `yaml:"forward"`
 	Upstreams []string          `yaml:"upstreams"`
 	Types     []string          `yaml:"types"`
+	Sharing   string            `yaml:"sharing"`
+	MinHits   int               `yaml:"min_hits"`
+	Exclude   []string          `yaml:"exclude"`
 	Trust     Trust             `yaml:"trust"`
 	Resources Resources         `yaml:"resources"`
 	networks  []netip.Prefix

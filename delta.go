@@ -37,7 +37,8 @@ func (b *bloom) test(k string, until int64, add bool) bool {
 	}
 	return present
 }
-func (m *mesh) inventory() bloom {
+func (m *mesh) inventory() bloom { return m.inventoryFor(allBuckets) }
+func (m *mesh) inventoryFor(group byte) bloom {
 	var b bloom
 	if m.round.Add(1)%12 == 0 {
 		return b
@@ -46,13 +47,14 @@ func (m *mesh) inventory() bloom {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	for k, v := range r.shared {
-		if v.until > time.Now().Unix() {
+		if v.until > time.Now().Unix() && (group == allBuckets || bucket(k) == group) {
 			b.test(k, v.until, true)
 		}
 	}
 	return b
 }
-func (r *resolver) snapshot(filter *bloom) []json.RawMessage {
+func (r *resolver) snapshot(filter *bloom) []json.RawMessage { return r.section(filter, allBuckets) }
+func (r *resolver) section(filter *bloom, group byte) []json.RawMessage {
 	data := make([]json.RawMessage, 0)
 	size := 2
 	add := func(raw []byte) bool {
@@ -70,7 +72,7 @@ func (r *resolver) snapshot(filter *bloom) []json.RawMessage {
 	}
 	candidates := make([]versioned, 0, len(r.shared))
 	for k, e := range r.shared {
-		if e.until <= time.Now().Unix() {
+		if e.until <= time.Now().Unix() || group != allBuckets && bucket(k) != group {
 			continue
 		}
 		if filter == nil {
@@ -93,7 +95,7 @@ func (r *resolver) snapshot(filter *bloom) []json.RawMessage {
 		})
 	}
 	if filter != nil {
-		for i, b := range r.trust.offers() {
+		for i, b := range r.trust.offersFor(group) {
 			if i >= 16 {
 				break
 			}
@@ -104,7 +106,7 @@ func (r *resolver) snapshot(filter *bloom) []json.RawMessage {
 		if len(data) >= 32 {
 			break
 		}
-		if b, cl, e := r.db.Get([]byte(v.k)); e == nil {
+		if b, cl, e := r.db.Get(r.storageKey(v.k)); e == nil {
 			add(b)
 			cl.Close()
 		}
@@ -137,14 +139,24 @@ func (m *mesh) handle(s network.Stream) {
 	_ = s.SetDeadline(time.Now().Add(8 * time.Second))
 	request := make([]byte, 32)
 	var filter *bloom
-	if s.Protocol() == deltaID {
+	group := allBuckets
+	if s.Protocol() == bucketID {
+		request = make([]byte, 33+bloomBytes)
+		filter = (*bloom)(request[33:])
+	} else if s.Protocol() == deltaID {
 		request = make([]byte, 32+bloomBytes)
 		filter = (*bloom)(request[32:])
 	}
 	if _, err := io.ReadFull(s, request); err != nil {
 		return
 	}
-	packet, err := json.Marshal(m.resolver.snapshot(filter))
+	if s.Protocol() == bucketID {
+		group = request[32]
+		if group >= bucketCount {
+			return
+		}
+	}
+	packet, err := json.Marshal(m.resolver.section(filter, group))
 	if err != nil {
 		return
 	}

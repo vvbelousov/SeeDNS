@@ -27,6 +27,10 @@ type cacheEntry struct {
 }
 type resolver struct {
 	importCount atomic.Uint64
+	interests   map[string]interest
+	pending     map[string]candidate
+	exchange    exchangeStats
+	lookup      func(context.Context, string, uint16) cacheEntry
 	db          *pebble.DB
 	roots       []*dns.DS
 	cfg         Config
@@ -49,10 +53,11 @@ func metric(name string) prometheus.Counter {
 	return prometheus.NewCounter(prometheus.CounterOpts{Name: "seedns_" + name + "_total", Help: "SeeDNS " + name})
 }
 func newResolver(db *pebble.DB, c Config, roots []*dns.DS) *resolver {
-	r := &resolver{db: db, roots: roots, cfg: c, stats: newStatistics(db), hot: map[string]uint64{}, trust: newTrust(c), allowed: map[string]bool{}, private: map[string]cacheEntry{}, shared: map[string]cacheEntry{}, requests: metric("requests"), hits: metric("cache_hits"), imports: metric("peer_imports"), invalid: metric("rejected_proofs"), slots: make(chan struct{}, 32)}
-	if r.cfg.Resources.ram == 0 {
-		_ = r.cfg.Resources.defaults()
+	_ = c.sharingDefaults()
+	if c.Resources.ram == 0 {
+		_ = c.Resources.defaults()
 	}
+	r := &resolver{interests: map[string]interest{}, pending: map[string]candidate{}, db: db, roots: roots, cfg: c, stats: newStatistics(db), hot: map[string]uint64{}, trust: newTrust(c), allowed: map[string]bool{}, private: map[string]cacheEntry{}, shared: map[string]cacheEntry{}, requests: metric("requests"), hits: metric("cache_hits"), imports: metric("peer_imports"), invalid: metric("rejected_proofs"), slots: make(chan struct{}, 32)}
 	for _, raw := range c.endpoints() {
 		u, _ := url.Parse(raw)
 		r.pool = append(r.pool, &upstream{raw: raw, info: endpointInfo{Address: u.Scheme + "://" + u.Host, State: "unknown"}})
@@ -71,18 +76,28 @@ func newResolver(db *pebble.DB, c Config, roots []*dns.DS) *resolver {
 			}
 		}
 	}
+	r.restoreDynamic()
 	return r
 }
 func key(name string, t uint16) string { return fmt.Sprintf("proof/%s/%d", strings.ToLower(name), t) }
 func (r *resolver) accept(p Proof, persist, remote bool) bool {
 	k := key(p.Name, p.Type)
-	if p.Name != strings.ToLower(p.Name) || !r.allowed[k] || p.Until <= time.Now().Unix() {
+	if p.Name != strings.ToLower(p.Name) || (!r.allowed[k] && !r.cfg.dynamicName(p.Name, p.Type)) || p.Until <= time.Now().Unix() {
+		return false
+	}
+	r.mu.RLock()
+	stale := r.shared[k].until >= p.Until
+	r.mu.RUnlock()
+	if stale {
 		return false
 	}
 	m, until, err := verify(p, r.roots, time.Now())
 	if err != nil {
 		r.invalid.Inc()
 		r.stats.bogus.Add(1)
+		return false
+	}
+	if !r.allowed[k] && p.Type == dns.TypeCNAME && !r.cfg.publicName(strings.ToLower(m.Answer[0].(*dns.CNAME).Target)) {
 		return false
 	}
 	p.Until = until
@@ -94,6 +109,28 @@ func (r *resolver) accept(p Proof, persist, remote bool) bool {
 	defer r.mu.Unlock()
 	if r.shared[k].until >= until || r.bytes+int64(len(b)-len(r.shared[k].packet)) > r.cfg.Resources.ram/4 {
 		return false
+	}
+	if !r.allowed[k] && r.shared[k].until == 0 && len(r.shared) >= r.cfg.dynamicLimit() {
+		count := 0
+		var cold string
+		for id, entry := range r.shared {
+			if !r.allowed[id] {
+				count++
+				if cold == "" || r.interests[id].count < r.interests[cold].count || (r.interests[id].count == r.interests[cold].count && entry.until < r.shared[cold].until) {
+					cold = id
+				}
+			}
+		}
+		if count >= r.cfg.dynamicLimit() {
+			if remote && r.shared[cold].until >= until && r.interests[k].count == 0 {
+				return false
+			}
+			if r.db.Delete(r.storageKey(cold), nil) != nil {
+				return false
+			}
+			r.bytes -= int64(len(r.shared[cold].packet))
+			delete(r.shared, cold)
+		}
 	}
 	if persist {
 		if r.db.Metrics().DiskSpaceUsage()+maxProof > uint64(r.cfg.Resources.disk) {
@@ -116,8 +153,15 @@ func (r *resolver) accept(p Proof, persist, remote bool) bool {
 			}
 		}
 		raw, e := json.Marshal(p)
-		if e != nil || len(raw) > maxProof || r.db.Set([]byte(k), raw, pebble.Sync) != nil {
+		if e != nil || len(raw) > maxProof || r.db.Set(r.storageKey(k), raw, pebble.Sync) != nil {
 			return false
+		}
+	}
+	// Do not retain duplicate per-DO copies of a newly public verified set.
+	for _, suffix := range []string{"/true", "/false"} {
+		if prev, ok := r.private[k+suffix]; ok {
+			r.bytes -= int64(len(prev.packet))
+			delete(r.private, k+suffix)
 		}
 	}
 	source := "upstream"
@@ -198,10 +242,14 @@ func (r *resolver) priorities() []string {
 	return keys
 }
 
-// Validate exact positive sets on demand, without writing the question to disk
-// or adding it to the public inventory. Unsupported answers retain upstream trust.
+// Keep ordinary answers local. A separate opt-in batch promotes eligible popular sets.
 func (r *resolver) resolve(ctx context.Context, n string, t uint16, do bool) (cacheEntry, error) {
 	local := r.cfg.local(n) != ""
+	if !local && r.lookup != nil && r.cfg.dynamicName(n, t) {
+		if e := r.lookup(ctx, n, t); e.until > time.Now().Unix() {
+			return e, nil
+		}
+	}
 	raw, err := r.query(ctx, n, t, do || (!local && portable[t]))
 	if err != nil {
 		return cacheEntry{}, err
@@ -224,6 +272,11 @@ func (r *resolver) resolve(ctx context.Context, n string, t uint16, do bool) (ca
 				r.invalid.Inc()
 				r.stats.bogus.Add(1)
 				return cacheEntry{}, invalid
+			}
+			if e == nil && !verified.shared && r.cfg.Trust.PublishUnsigned {
+				if a, ok := unsigned(n, t, &m); ok {
+					r.stage(key(n, t), candidate{vote: &a, until: a.Until})
+				}
 			}
 			if e == nil && verified.shared {
 				return verified, nil
@@ -280,7 +333,11 @@ func (r *resolver) answer(ctx context.Context, q *dns.Msg) (out *dns.Msg) {
 	k := key(name, typ)
 	priv := fmt.Sprintf("%s/%t", k, do)
 	now := time.Now().Unix()
+	eligible := !r.allowed[k] && r.cfg.dynamicName(name, typ)
 	r.mu.Lock()
+	if eligible && (r.cfg.Sharing == "popular" || r.shared[k].until > now || r.shared[key(name, dns.TypeCNAME)].until > now) {
+		r.demand(k, now)
+	}
 	if r.allowed[k] {
 		r.hot[k]++
 	}
@@ -321,7 +378,9 @@ func (r *resolver) answer(ctx context.Context, q *dns.Msg) (out *dns.Msg) {
 		} else {
 			entry = v.(cacheEntry)
 			source = entry.source
-			r.putPrivate(priv, entry)
+			if entry.source != "p2p" && entry.source != "trusted" {
+				r.putPrivate(priv, entry)
+			}
 		}
 	}
 	var m dns.Msg

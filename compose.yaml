@@ -14,6 +14,7 @@ services:
       SEEDNS_MODE:
       SEEDNS_DOH:
       SEEDNS_UPSTREAMS:
+      SEEDNS_SHARING:
       SEEDNS_PROFILE:
       SEEDNS_DNS:
       SEEDNS_UI:

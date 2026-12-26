@@ -47,6 +47,8 @@ func (r *resolver) material(ctx context.Context, n string, t uint16) ([]byte, er
 // Follow only complete, exact, individually signed links. Never query a
 // CNAME target obtained from a peer, including during offline assembly.
 func (r *resolver) verifiedAnswer(ctx context.Context, n string, t uint16, m *dns.Msg) (cacheEntry, error) {
+	original := key(n, t)
+	var proofs []Proof
 	out := question(n, t, false)
 	out.Response = true
 	expiry := time.Now().Unix() + 3600
@@ -95,10 +97,15 @@ func (r *resolver) verifiedAnswer(ctx context.Context, n string, t uint16, m *dn
 		if e != nil {
 			return cacheEntry{}, e
 		}
+		proof.Until = until
+		proofs = append(proofs, proof)
 		out.Answer = append(out.Answer, answer.Answer...)
 		expiry = min(expiry, until)
 		if typ == t {
 			packet, e := out.Pack()
+			if e == nil {
+				r.stage(original, candidate{proofs: proofs, until: expiry})
+			}
 			return cacheEntry{packet, expiry, true, "upstream"}, e
 		}
 		if len(answer.Answer) != 2 {

@@ -140,6 +140,12 @@ func diagnose(c Config, v map[string]any) error {
 	}
 	fmt.Printf("Snapshots %v attempts / %v failed  last %v  first %s\n", nw["attempts"], nw["failures"], last, delay("firstSnapshotMs"))
 	fmt.Printf("DNSSEC %v/%v  imports %v  first import %s\n", v["verified"], v["catalog"], v["imports"], delay("firstImportMs"))
+	if cache, ok := v["cache"].(map[string]any); ok {
+		if d, ok := cache["dynamic"].(map[string]any); ok {
+			fmt.Printf("Dynamic %v  fresh %v/%v  promoted %v  refreshed %v\n", d["mode"], d["active"], d["limit"], d["promotions"], d["refreshes"])
+			fmt.Printf("Group lookups %v  hits %v  DHT searches %v  announcements %v\n", d["lookups"], d["hits"], d["dhtSearches"], d["advertisements"])
+		}
+	}
 	if c.Mode == "public" && v["routing"] == float64(0) {
 		fmt.Println("WARN no DHT routes yet. Check bootstrap DNS and outbound TCP/UDP.")
 	}

@@ -23,6 +23,7 @@ type attestation struct {
 }
 type trustCache struct {
 	sync.Mutex
+	cfg        Config
 	publishers map[peer.ID]bool
 	threshold  int
 	allowed    map[string]bool
@@ -31,7 +32,7 @@ type trustCache struct {
 }
 
 func newTrust(c Config) *trustCache {
-	t := &trustCache{publishers: map[peer.ID]bool{}, threshold: c.Trust.Threshold, allowed: map[string]bool{}, local: map[string]attestation{}, votes: map[string]map[peer.ID]attestation{}}
+	t := &trustCache{cfg: c, publishers: map[peer.ID]bool{}, threshold: c.Trust.Threshold, allowed: map[string]bool{}, local: map[string]attestation{}, votes: map[string]map[peer.ID]attestation{}}
 	for _, s := range c.Trust.Publishers {
 		id, e := peer.Decode(s)
 		if e == nil {
@@ -48,7 +49,7 @@ func newTrust(c Config) *trustCache {
 func (t *trustCache) observe(id peer.ID, a attestation) bool {
 	k := key(a.Name, a.Type)
 	now := time.Now().Unix()
-	if !t.publishers[id] || !t.allowed[k] || a.Name != strings.ToLower(a.Name) || len(a.IPs) == 0 || len(a.IPs) > 16 || a.Until <= now || a.Until > now+300 {
+	if !t.publishers[id] || (!t.allowed[k] && (!t.cfg.Trust.Dynamic || !t.cfg.contributes(a.Name, a.Type) || t.static(a.Name))) || a.Name != strings.ToLower(a.Name) || len(a.IPs) == 0 || len(a.IPs) > 16 || a.Until <= now || a.Until > now+300 {
 		return false
 	}
 	for _, s := range a.IPs {
@@ -61,6 +62,12 @@ func (t *trustCache) observe(id peer.ID, a attestation) bool {
 	t.Lock()
 	defer t.Unlock()
 	if t.votes[k] == nil {
+		if !t.allowed[k] && len(t.votes) >= len(t.allowed)+t.cfg.dynamicLimit() {
+			t.prune(now)
+			if len(t.votes) >= len(t.allowed)+t.cfg.dynamicLimit() {
+				return false
+			}
+		}
 		t.votes[k] = map[peer.ID]attestation{}
 	}
 	t.votes[k][id] = a
@@ -113,11 +120,16 @@ func (t *trustCache) lookup(k string) cacheEntry {
 	}
 	return result
 }
-func (t *trustCache) offers() []json.RawMessage {
+func (t *trustCache) offers() []json.RawMessage { return t.offersFor(allBuckets) }
+func (t *trustCache) offersFor(group byte) []json.RawMessage {
 	t.Lock()
 	defer t.Unlock()
+	t.prune(time.Now().Unix())
 	var offers []json.RawMessage
-	for _, a := range t.local {
+	for k, a := range t.local {
+		if group != allBuckets && bucket(k) != group {
+			continue
+		}
 		if a.Until > time.Now().Unix() {
 			b, _ := json.Marshal(a)
 			offers = append(offers, b)
@@ -140,30 +152,85 @@ func (r *resolver) warmTrusted(ctx context.Context) bool {
 		}
 		raw, err := r.query(ctx, n, typ, true)
 		var m dns.Msg
-		if err != nil || m.Unpack(raw) != nil || m.AuthenticatedData || m.Rcode != 0 || len(m.Answer) < 1 || len(m.Answer) > 16 || !safeRecords(m.Answer) {
+		if err != nil || m.Unpack(raw) != nil {
 			continue
 		}
-		a := attestation{Name: n, Type: typ, Until: time.Now().Unix() + 300}
-		for _, rr := range m.Answer {
-			h := rr.Header()
-			if h.Class != 1 || h.Rrtype != typ || !strings.EqualFold(h.Name, n) {
-				break
-			}
-			a.Until = min(a.Until, time.Now().Unix()+int64(h.Ttl))
-			switch v := rr.(type) {
-			case *dns.A:
-				a.IPs = append(a.IPs, v.A.String())
-			case *dns.AAAA:
-				a.IPs = append(a.IPs, v.AAAA.String())
-			}
-		}
-		if len(a.IPs) != len(m.Answer) {
+		a, ok := unsigned(n, typ, &m)
+		if !ok {
 			continue
 		}
-		r.trust.Lock()
-		r.trust.local[k] = a
-		r.trust.Unlock()
+		r.trust.publish(a)
 		changed = true
 	}
 	return changed
+}
+func unsigned(n string, typ uint16, m *dns.Msg) (attestation, bool) {
+	var a attestation
+	if (typ != dns.TypeA && typ != dns.TypeAAAA) || m.AuthenticatedData || m.Rcode != 0 || len(m.Answer) == 0 || len(m.Answer) > 16 || !safeRecords(m.Answer) {
+		return a, false
+	}
+	now := time.Now().Unix()
+	a = attestation{Name: n, Type: typ, Until: now + 300}
+	for _, rr := range m.Answer {
+		h := rr.Header()
+		if h.Class != dns.ClassINET || h.Rrtype != typ || !strings.EqualFold(h.Name, n) {
+			return a, false
+		}
+		a.Until = min(a.Until, now+int64(h.Ttl))
+		switch v := rr.(type) {
+		case *dns.A:
+			a.IPs = append(a.IPs, v.A.String())
+		case *dns.AAAA:
+			a.IPs = append(a.IPs, v.AAAA.String())
+		default:
+			return a, false
+		}
+	}
+	return a, a.Until > now
+}
+func (t *trustCache) static(n string) bool {
+	for _, v := range t.cfg.Catalog {
+		if n == v {
+			return true
+		}
+	}
+	return false
+}
+func (t *trustCache) publish(a attestation) {
+	t.Lock()
+	defer t.Unlock()
+	t.prune(time.Now().Unix())
+	k := key(a.Name, a.Type)
+	if t.allowed[k] || t.cfg.Trust.PublishUnsigned && !t.static(a.Name) && (t.local[k].Until != 0 || len(t.local) < len(t.allowed)+t.cfg.dynamicLimit()) {
+		t.local[k] = a
+	}
+}
+
+// Caller holds the trust lock.
+func (t *trustCache) prune(now int64) {
+	for k, a := range t.local {
+		if a.Until <= now {
+			delete(t.local, k)
+		}
+	}
+	for k, group := range t.votes {
+		for id, a := range group {
+			if a.Until <= now {
+				delete(group, id)
+			}
+		}
+		if len(group) == 0 {
+			delete(t.votes, k)
+		}
+	}
+}
+func (t *trustCache) keys() []string {
+	t.Lock()
+	defer t.Unlock()
+	t.prune(time.Now().Unix())
+	keys := make([]string, 0, len(t.votes))
+	for k := range t.votes {
+		keys = append(keys, k)
+	}
+	return keys
 }

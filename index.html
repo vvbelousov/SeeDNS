@@ -23,13 +23,14 @@ footer{padding:20px 4px;font-size:13px}a{color:#19564a}footer span{margin-right:
 </style>
 <main><header><svg width="41" height="41" viewBox="0 0 44 44" aria-hidden="true"><rect width="44" height="44" rx="14" fill="#143933"/><path d="M5 22Q22 1 39 22Q22 43 5 22Z" fill="#c5f477"/><circle cx="22" cy="22" r="7" fill="#143933"/><circle cx="25" cy="19" r="2" fill="white"/></svg><strong>SeeDNS</strong><aside id="state" role="status">Connecting</aside></header>
 <h1>Node overview</h1><p id="caption">Reading local status…</p>
-<section class="cards"><article><small>DNSSEC catalog</small><b id="verified">—</b></article><article><small>Peer imports</small><b id="imports">—</b></article><article><small>DNS queries</small><b id="queries">—</b></article><article><small>Cache hit ratio</small><b id="hits">—</b></article></section>
+<section class="cards"><article><small>Pinned DNSSEC sets</small><b id="verified">—</b></article><article><small>Peer imports</small><b id="imports">—</b></article><article><small>DNS queries</small><b id="queries">—</b></article><article><small>Cache hit ratio</small><b id="hits">—</b></article></section>
 <section><article id="chart"><div class="row"><h2>DNS activity</h2><select id="period" aria-label="Time range"><option value="hour">Last hour</option><option value="day">Last day</option><option value="week">Last week</option><option value="month">Last 30 days</option></select></div>
 <svg id="plot" role="img" aria-label="Queries and cache hits"></svg>
 <div class="legend"><span id="from"></span><span><span class="dot">■ Queries</span>　<span class="light">■ Cache hits</span></span><span>Now</span></div></article>
 <article><div class="row"><h2>Local topology</h2><small id="nat"></small></div>
 <svg id="map" role="img" aria-label="Connected SeeDNS neighbors"></svg><div class="legend" id="links"></div></article></section>
 <div class="detail"><div class="row"><h2>SeeDNS peers</h2><small id="summary"></small></div><div class="scroll"><table><thead><tr><th>Peer ID</th><th>Transport</th><th>Connection</th><th>RTT</th><th>Received</th><th>Sent</th><th>Imports</th><th>Last exchange</th></tr></thead><tbody id="peers"></tbody></table></div></div>
+<section><article><h2>Dynamic cache</h2><dl id="dynamic"></dl></article><article><h2>Discovery</h2><dl id="buckets"></dl></article></section>
 <section><article><h2>Resolver</h2><dl id="resolver"></dl></article><article><h2>Peer network</h2><dl id="network"></dl></article></section>
 <div class="detail"><h2>Upstreams</h2><div class="scroll"><table><thead><tr><th>Endpoint</th><th>Health</th><th>Latency</th><th>Success</th><th>Failure</th></tr></thead><tbody id="ups"></tbody></table></div></div>
 <section><article><h2>Node settings</h2><dl id="settings"></dl></article></section>
@@ -78,6 +79,9 @@ async function refresh(){
  put('summary',n.topicPeers+' topic peers · '+n.neighbors+' discovered')
  table('peers',n.peers.map(v=>[v.id,v.transport||'—',v.connection+' '+v.direction,v.rttMs?ms(v.rttMs):'—',bytes(v.received),bytes(v.sent),v.imports,stamp(v.last)]),'No exchange yet. DHT nodes only provide routing.')
  table('ups',n.upstreams.map(v=>[v.address,v.state,v.success?ms(v.latencyMs):'—',v.success,v.failures]),'Upstreams disabled')
+ const d=c.dynamic
+ details('dynamic',{'Sharing':d.mode,'Fresh / capacity':d.active+' / '+d.limit,'Local promotions':d.promotions,'Early refreshes':d.refreshes})
+ details('buckets',{'Group lookups':d.lookups,'Peer hits':d.hits,'DHT searches':d.dhtSearches,'Announcements':d.advertisements})
  details('resolver',{'Mean / P95 / P99':[s.avgMs,s.p95Ms,s.p99Ms].map(ms).join(' / '),'Peer answers':s.p2p,'Upstream / local':(s.sources.upstream||0)+' / '+(s.sources.local||0),'Rejected / bogus':s.rejected+' / '+s.bogus,'Fresh / DB size':c.entries+' / '+bytes(c.dbBytes),'Trust levels':Object.entries(c.levels).map(([k,v])=>k+' '+v).join(' · ')})
  details('network',{'First snapshot':ms(t.firstSnapshotMs),'First import':ms(t.firstImportMs),'Last snapshot':stamp(n.lastSnapshot),'Pulls / failed':t.attempts+' / '+t.failures,'Received / sent':bytes(t.received)+' / '+bytes(t.sent),'Relay addresses':t.relayAddresses,'Hole punches':t.holePunchSuccess+' successful / '+t.holePunches+' started'})
  details('settings',{'DNS listeners':[n.dns,...(n.lan||[])].join(' · '),'Profile':r.profile+' · '+r.max_memory+' RAM · '+r.max_storage+' disk · '+r.max_peers+' peers','Peer ID':n.id,'Addresses':(n.addresses||[]).join('   ')||'None'})
