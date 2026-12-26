@@ -4,7 +4,38 @@ ui: 127.0.0.1:53057
 listen:
   - /ip4/0.0.0.0/udp/53054/quic-v1
   - /ip4/0.0.0.0/tcp/53054
-doh: https://cloudflare-dns.com/dns-query
 relay: false
 peers: []
+
+# A list overrides the single endpoint. Each provider sees probes and may see queries.
+doh: https://cloudflare-dns.com/dns-query
+# upstreams:
+#   - https://cloudflare-dns.com/dns-query
+#   - https://dns.google/dns-query
+#   - tls://dns.quad9.net:853
+
+# Public inventory only. Never include a private zone.
 catalog: [cloudflare.com, ietf.org, nic.cz, ripe.net, isc.org]
+types: [A, AAAA]
+# types: [A, AAAA, CNAME, MX, TXT, NS, SRV, HTTPS, SVCB, DNSKEY, DS]
+
+# LAN requires explicit private addresses and private client subnets.
+# lan: ["192.168.10.2:53053"]
+# acl: ["192.168.10.0/24"]
+# forward:
+#   home.arpa: 192.168.10.1:53
+#   10.168.192.in-addr.arpa: 192.168.10.1:53
+
+resources:
+  profile: home
+  # max_memory: 256MiB
+  # max_storage: 2GiB
+  # max_peers: 64
+  # max_upload: 5Mbps
+  # max_download: 20Mbps
+
+# Optional direct publisher trust. See the security model before enabling.
+# trust:
+#   domains: [unsigned.example]
+#   publishers: [REPLACE_WITH_FIRST_PEER_ID, REPLACE_WITH_SECOND_PEER_ID]
+#   threshold: 2

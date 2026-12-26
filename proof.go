@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/netip"
 	"strings"
 	"time"
@@ -11,7 +10,7 @@ import (
 	"github.com/miekg/dns"
 )
 
-// Only exact positive A/AAAA RRsets from the public seed catalog are portable.
+// Only exact positive RRsets from the public seed catalog are portable.
 // A proof is ordered root DNSKEY, (DS, DNSKEY)*, answer. No remote AD bit is trusted.
 type Proof struct {
 	Name  string
@@ -95,7 +94,7 @@ func matches(k *dns.DNSKEY, ds []*dns.DS) bool {
 
 func publicIP(a netip.Addr) bool {
 	a = a.Unmap()
-	if !a.IsGlobalUnicast() || a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() {
+	if !a.IsValid() || !a.IsGlobalUnicast() || a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() {
 		return false
 	}
 	for _, prefix := range []string{"100.64.0.0/10", "198.18.0.0/15", "0.0.0.0/8", "240.0.0.0/4", "64:ff9b::/96"} {
@@ -108,17 +107,24 @@ func publicIP(a netip.Addr) bool {
 
 func verify(p Proof, roots []*dns.DS, now time.Time) (*dns.Msg, int64, error) {
 	fail := func() (*dns.Msg, int64, error) { return nil, 0, invalid }
-	labels := dns.SplitDomainName(p.Name)
-	if len(labels) < 2 || len(labels) > 5 || p.Type != dns.TypeA && p.Type != dns.TypeAAAA || len(p.Chain) != 2*len(labels)+2 {
+	if !portable[p.Type] || !dns.IsFqdn(p.Name) || len(p.Chain) < 2 || len(p.Chain) > 32 || len(p.Chain)%2 != 0 {
 		return fail()
 	}
+	depth := len(p.Chain)/2 - 1
 	ds := roots
 	var parent []*dns.DNSKEY
 	zone := "."
 	expiry := min(p.Until, now.Unix()+3600)
-	for i := 0; i <= len(labels); i++ {
+	for i := 0; i <= depth; i++ {
 		if i > 0 {
-			child := strings.Join(labels[len(labels)-i:], ".") + "."
+			var part dns.Msg
+			if part.Unpack(p.Chain[2*i-1]) != nil || len(part.Answer) == 0 {
+				return fail()
+			}
+			child := strings.ToLower(part.Answer[0].Header().Name)
+			if child == zone || !dns.IsSubDomain(zone, child) || !dns.IsSubDomain(child, p.Name) {
+				return fail()
+			}
 			rr, sigs, err := rrset(p.Chain[2*i-1], child, dns.TypeDS)
 			if err != nil {
 				return fail()
@@ -156,7 +162,10 @@ func verify(p Proof, roots []*dns.DS, now time.Time) (*dns.Msg, int64, error) {
 		}
 		expiry = min(expiry, until)
 	}
-	rr, sigs, err := rrset(p.Chain[len(p.Chain)-1], zone, p.Type)
+	if !dns.IsSubDomain(zone, p.Name) || p.Type == dns.TypeDS && zone == p.Name || p.Type == dns.TypeDNSKEY && zone != p.Name {
+		return fail()
+	}
+	rr, sigs, err := rrset(p.Chain[len(p.Chain)-1], p.Name, p.Type)
 	if err != nil {
 		return fail()
 	}
@@ -168,22 +177,11 @@ func verify(p Proof, roots []*dns.DS, now time.Time) (*dns.Msg, int64, error) {
 	if expiry <= now.Unix() {
 		return fail()
 	}
-	for _, r := range rr {
-		var a netip.Addr
-		switch v := r.(type) {
-		case *dns.A:
-			a, _ = netip.AddrFromSlice(v.A)
-		case *dns.AAAA:
-			a, _ = netip.AddrFromSlice(v.AAAA)
-		default:
-			return fail()
-		}
-		if !publicIP(a) {
-			return fail()
-		}
+	if p.Type == dns.TypeCNAME && len(rr) != 1 || !safeRecords(rr) {
+		return fail()
 	}
 	m := new(dns.Msg)
-	m.SetQuestion(zone, p.Type)
+	m.SetQuestion(p.Name, p.Type)
 	m.Response = true
 	m.AuthenticatedData = true
 	m.Answer = append(rr, sig)
@@ -193,20 +191,51 @@ func verify(p Proof, roots []*dns.DS, now time.Time) (*dns.Msg, int64, error) {
 type getRR func(context.Context, string, uint16) ([]byte, error)
 
 func makeProof(ctx context.Context, name string, typ uint16, get getRR) (Proof, error) {
-	labels := dns.SplitDomainName(name)
-	order := []dns.Question{{Name: ".", Qtype: dns.TypeDNSKEY}}
-	for i := len(labels) - 1; i >= 0; i-- {
-		child := strings.Join(labels[i:], ".") + "."
-		order = append(order, dns.Question{Name: child, Qtype: dns.TypeDS}, dns.Question{Name: child, Qtype: dns.TypeDNSKEY})
-	}
-	order = append(order, dns.Question{Name: name, Qtype: typ})
 	p := Proof{Name: name, Type: typ, Until: time.Now().Unix() + 3600}
-	for _, q := range order {
-		b, err := get(ctx, q.Name, q.Qtype)
-		if err != nil {
-			return p, fmt.Errorf("%s: %w", q.Name, err)
+	b, e := get(ctx, name, typ)
+	if e != nil {
+		return p, e
+	}
+	_, sigs, e := rrset(b, name, typ)
+	if e != nil {
+		return p, e
+	}
+	p.Chain = append(p.Chain, b)
+	// Follow the signed delegation path upwards. Host labels need no DS.
+	zone := strings.ToLower(sigs[0].SignerName)
+	if !dns.IsSubDomain(zone, name) {
+		return p, invalid
+	}
+	for zone != "." {
+		if len(p.Chain) >= 31 {
+			return p, invalid
 		}
-		p.Chain = append(p.Chain, b)
+		keys, err := get(ctx, zone, dns.TypeDNSKEY)
+		if err != nil {
+			return p, err
+		}
+		ds, err := get(ctx, zone, dns.TypeDS)
+		if err != nil {
+			return p, err
+		}
+		_, ss, err := rrset(ds, zone, dns.TypeDS)
+		if err != nil {
+			return p, err
+		}
+		parent := strings.ToLower(ss[0].SignerName)
+		if zone == parent || !dns.IsSubDomain(parent, zone) {
+			return p, invalid
+		}
+		p.Chain = append(p.Chain, keys, ds)
+		zone = parent
+	}
+	root, err := get(ctx, ".", dns.TypeDNSKEY)
+	if err != nil {
+		return p, err
+	}
+	p.Chain = append(p.Chain, root)
+	for i, j := 0, len(p.Chain)-1; i < j; i, j = i+1, j-1 {
+		p.Chain[i], p.Chain[j] = p.Chain[j], p.Chain[i]
 	}
 	return p, nil
 }

@@ -9,7 +9,10 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/libp2p/go-libp2p"
@@ -19,11 +22,13 @@ import (
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/discovery"
 	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/metrics"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/p2p/discovery/routing"
 	"github.com/libp2p/go-libp2p/p2p/host/autorelay"
+	"github.com/libp2p/go-libp2p/p2p/protocol/holepunch"
 	ma "github.com/multiformats/go-multiaddr"
 	manet "github.com/multiformats/go-multiaddr/net"
 	"golang.org/x/time/rate"
@@ -59,24 +64,33 @@ func (g gate) InterceptSecured(_ network.Direction, id peer.ID, _ network.ConnMu
 func (g gate) InterceptUpgraded(network.Conn) (bool, control.DisconnectReason) { return true, 0 }
 
 type mesh struct {
-	h        host.Host
-	router   *dht.IpfsDHT
-	disc     *routing.RoutingDiscovery
-	topic    *ps.Topic
-	sub      *ps.Subscription
-	priv     crypto.PrivKey
-	resolver *resolver
-	config   Config
-	static   []peer.AddrInfo
-	trigger  chan struct{}
-	serve    chan struct{}
-	quota    *rate.Limiter
-	wg       sync.WaitGroup
-	stop     context.CancelFunc
-	lock     sync.Mutex
-	known    map[peer.ID]peer.AddrInfo
-	lastPull time.Time
-	closing  bool
+	h                                    host.Host
+	router                               *dht.IpfsDHT
+	disc                                 *routing.RoutingDiscovery
+	topic                                *ps.Topic
+	sub                                  *ps.Subscription
+	priv                                 crypto.PrivKey
+	resolver                             *resolver
+	config                               Config
+	static                               []peer.AddrInfo
+	trigger                              chan struct{}
+	serve                                chan struct{}
+	quota                                *rate.Limiter
+	wg                                   sync.WaitGroup
+	stop                                 context.CancelFunc
+	lock                                 sync.Mutex
+	known                                map[peer.ID]peer.AddrInfo
+	lastPull                             time.Time
+	closing                              bool
+	ctx                                  context.Context
+	bandwidth                            *metrics.BandwidthCounter
+	upload, download                     *rate.Limiter
+	round                                atomic.Uint64
+	started                              time.Time
+	records                              map[peer.ID]peerRecord
+	failures, attempts, punches, punchOK atomic.Uint64
+	reach                                atomic.Int32
+	firstPull, firstImport               time.Time
 }
 
 func identity(dir string) (crypto.PrivKey, error) {
@@ -109,7 +123,10 @@ func identity(dir string) (crypto.PrivKey, error) {
 
 func startMesh(parent context.Context, c Config, r *resolver) (*mesh, error) {
 	ctx, cancel := context.WithCancel(parent)
-	m := &mesh{config: c, resolver: r, stop: cancel, trigger: make(chan struct{}, 1), serve: make(chan struct{}, 4), quota: rate.NewLimiter(2, 8), known: make(map[peer.ID]peer.AddrInfo)}
+	if c.Resources.ram == 0 {
+		_ = c.Resources.defaults()
+	}
+	m := &mesh{ctx: ctx, started: time.Now(), records: map[peer.ID]peerRecord{}, bandwidth: metrics.NewBandwidthCounter(), upload: rate.NewLimiter(rate.Limit(c.Resources.up), 16384), download: rate.NewLimiter(rate.Limit(c.Resources.down), 16384), config: c, resolver: r, stop: cancel, trigger: make(chan struct{}, 1), serve: make(chan struct{}, 4), quota: rate.NewLimiter(2, 8), known: make(map[peer.ID]peer.AddrInfo)}
 	ok := false
 	defer func() {
 		if !ok {
@@ -131,9 +148,9 @@ func startMesh(parent context.Context, c Config, r *resolver) (*mesh, error) {
 		m.static = append(m.static, *p)
 	}
 	relayCandidates := make(chan peer.AddrInfo, 32)
-	opts := []libp2p.Option{libp2p.Identity(m.priv), libp2p.ListenAddrStrings(c.Listen...), libp2p.ConnectionGater(g), libp2p.DisableMetrics()}
+	opts := []libp2p.Option{libp2p.Identity(m.priv), libp2p.ListenAddrStrings(c.Listen...), libp2p.ConnectionGater(g), libp2p.DisableMetrics(), libp2p.BandwidthReporter(m.bandwidth)}
 	if !g.private && !g.lab {
-		opts = append(opts, libp2p.EnableHolePunching(), libp2p.EnableAutoRelayWithPeerSource(func(c context.Context, n int) <-chan peer.AddrInfo {
+		opts = append(opts, libp2p.EnableHolePunching(holepunch.WithTracer(m)), libp2p.EnableAutoRelayWithPeerSource(func(c context.Context, n int) <-chan peer.AddrInfo {
 			out := make(chan peer.AddrInfo, n)
 			for i := 0; i < n; i++ {
 				select {
@@ -179,11 +196,19 @@ func startMesh(parent context.Context, c Config, r *resolver) (*mesh, error) {
 		return nil, err
 	}
 	m.h.SetStreamHandler(streamID, m.handle)
+	m.h.SetStreamHandler(deltaID, m.handle)
+	m.run(func() { m.monitor(ctx) })
+	if !g.lab {
+		m.run(func() { r.probe(ctx) })
+	}
 	if !g.private && !g.lab {
 		if b, cl, e := r.db.Get([]byte("neighbors")); e == nil {
 			var prior []peer.AddrInfo
 			if json.Unmarshal(b, &prior) == nil {
 				for _, p := range prior {
+					if len(m.known) >= c.Resources.Peers {
+						break
+					}
 					m.known[p.ID] = p
 				}
 			}
@@ -210,17 +235,26 @@ func startMesh(parent context.Context, c Config, r *resolver) (*mesh, error) {
 		m.run(func() { m.discover(ctx, relayCandidates) })
 		m.run(func() {
 			for ctx.Err() == nil {
+				prior := m.advertisement()
 				delay := time.Minute
 				if _, e := m.disc.Advertise(ctx, room); e == nil {
 					delay = 2 * time.Hour
 				}
-				if c.Relay {
+				if c.Relay && network.Reachability(m.reach.Load()) == network.ReachabilityPublic {
 					_, _ = m.disc.Advertise(ctx, room+".relay")
 				}
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(delay):
+				// Re-announce when AutoRelay obtains a reservation, rather than
+				// leaving stale provider addresses until the next regular refresh.
+				deadline := time.Now().Add(delay)
+				for time.Now().Before(deadline) {
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(30 * time.Second):
+					}
+					if prior != m.advertisement() {
+						break
+					}
 				}
 			}
 		})
@@ -258,7 +292,7 @@ func (m *mesh) discover(ctx context.Context, relays chan peer.AddrInfo) {
 	for ctx.Err() == nil {
 		for _, ns := range []string{room, room + ".relay"} {
 			query, cancel := context.WithTimeout(ctx, 20*time.Second)
-			found, e := m.disc.FindPeers(query, ns, discovery.Limit(24))
+			found, e := m.disc.FindPeers(query, ns, discovery.Limit(min(128, m.config.Resources.Peers)))
 			if e == nil {
 				for p := range found {
 					if p.ID == m.h.ID() || len(p.Addrs) == 0 {
@@ -272,7 +306,7 @@ func (m *mesh) discover(ctx context.Context, relays chan peer.AddrInfo) {
 						continue
 					}
 					m.lock.Lock()
-					if len(m.known) < 32 {
+					if _, exists := m.known[p.ID]; exists || len(m.known) < m.config.Resources.Peers {
 						m.known[p.ID] = p
 					}
 					m.lock.Unlock()
@@ -302,71 +336,24 @@ func (m *mesh) refresh(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(time.Minute):
+		case <-time.After(20 * time.Second):
 		}
 	}
 }
-func (m *mesh) handle(s network.Stream) {
-	m.lock.Lock()
-	if m.closing || !m.quota.Allow() {
-		m.lock.Unlock()
-		_ = s.Reset()
-		return
-	}
-	m.wg.Add(1)
-	m.lock.Unlock()
-	defer m.wg.Done()
-	select {
-	case m.serve <- struct{}{}:
-		defer func() { <-m.serve }()
-	default:
-		_ = s.Reset()
-		return
-	}
-	defer s.Close()
-	_ = s.SetDeadline(time.Now().Add(8 * time.Second))
-	nonce := make([]byte, 32)
-	if _, err := io.ReadFull(s, nonce); err != nil {
-		return
-	}
-	data := make([]json.RawMessage, 0)
-	size := 2
-	r := m.resolver
-	for k := range r.allowed {
-		r.mu.RLock()
-		until := r.shared[k].until
-		r.mu.RUnlock()
-		if until <= time.Now().Unix() {
-			continue
+func (m *mesh) pull(parent context.Context, p peer.AddrInfo) (result error) {
+	start := time.Now()
+	m.attempts.Add(1)
+	defer func() {
+		if result != nil {
+			m.failures.Add(1)
 		}
-		if b, cl, e := r.db.Get([]byte(k)); e == nil {
-			if size+len(b)+1 <= maxSnapshot {
-				data = append(data, append([]byte(nil), b...))
-				size += len(b) + 1
-			}
-			cl.Close()
-		}
-	}
-	packet, e := json.Marshal(data)
-	if e != nil {
-		return
-	}
-	sig, e := m.priv.Sign(signed(nonce, packet))
-	if e != nil {
-		return
-	}
-	_, _ = s.Write(append(sig, packet...))
-}
-func signed(nonce, packet []byte) []byte {
-	return append(append([]byte(streamID), nonce...), packet...)
-}
-func (m *mesh) pull(parent context.Context, p peer.AddrInfo) error {
+	}()
 	ctx, cancel := context.WithTimeout(network.WithAllowLimitedConn(parent, "catalog"), 9*time.Second)
 	defer cancel()
 	if err := m.h.Connect(ctx, p); err != nil {
 		return err
 	}
-	s, err := m.h.NewStream(ctx, p.ID, streamID)
+	s, err := m.h.NewStream(ctx, p.ID, deltaID, streamID)
 	if err != nil {
 		return err
 	}
@@ -376,10 +363,14 @@ func (m *mesh) pull(parent context.Context, p peer.AddrInfo) error {
 	if _, err = rand.Read(nonce); err != nil {
 		return err
 	}
-	if _, err = s.Write(nonce); err != nil {
+	if s.Protocol() == deltaID {
+		b := m.inventory()
+		nonce = append(nonce, b[:]...)
+	}
+	if err = writeLimited(ctx, s, nonce, m.upload); err != nil {
 		return err
 	}
-	raw, err := io.ReadAll(io.LimitReader(s, maxSnapshot+65))
+	raw, err := io.ReadAll(io.LimitReader(limitedReader{ctx, s, m.download}, maxSnapshot+65))
 	if err != nil {
 		return err
 	}
@@ -390,7 +381,7 @@ func (m *mesh) pull(parent context.Context, p peer.AddrInfo) error {
 	if pub == nil || pub.Type() != crypto.Ed25519 {
 		return invalid
 	}
-	valid, err := pub.Verify(signed(nonce, raw[64:]), raw[:64])
+	valid, err := pub.Verify(signedFor(s.Protocol(), nonce, raw[64:]), raw[:64])
 	if err != nil || !valid {
 		return invalid
 	}
@@ -398,6 +389,7 @@ func (m *mesh) pull(parent context.Context, p peer.AddrInfo) error {
 	if json.Unmarshal(raw[64:], &entries) != nil || len(entries) > 32 {
 		return invalid
 	}
+	accepted := 0
 	seen := map[string]bool{}
 	for _, b := range entries {
 		var item Proof
@@ -409,30 +401,55 @@ func (m *mesh) pull(parent context.Context, p peer.AddrInfo) error {
 			continue
 		}
 		seen[k] = true
-		m.resolver.accept(item, true, true)
+		if s.Protocol() == deltaID && len(item.Chain) == 0 {
+			var a attestation
+			if json.Unmarshal(b, &a) == nil {
+				m.resolver.trust.observe(p.ID, a)
+			}
+		} else if m.resolver.accept(item, true, true) {
+			accepted++
+		}
 	}
-	m.lock.Lock()
-	m.lastPull = time.Now()
-	m.lock.Unlock()
+	m.note(p.ID, true, accepted, time.Since(start))
 	return nil
 }
 func (m *mesh) syncLoop(ctx context.Context) {
 	for {
 		m.lock.Lock()
 		targets := append([]peer.AddrInfo(nil), m.static...)
+		seen := map[peer.ID]bool{}
+		for _, p := range targets {
+			seen[p.ID] = true
+		}
 		for _, p := range m.known {
-			targets = append(targets, p)
+			if !seen[p.ID] {
+				targets = append(targets, p)
+				seen[p.ID] = true
+			}
+		}
+		for id := range m.records {
+			if !seen[id] && len(m.h.Network().ConnsToPeer(id)) > 0 {
+				targets = append(targets, peer.AddrInfo{ID: id})
+			}
 		}
 		m.lock.Unlock()
+		if len(targets) > 3 {
+			offset := int(m.round.Load()) % len(targets)
+			targets = append(targets[offset:], targets[:offset]...)
+		}
+		before := m.resolver.importCount.Load()
 		successes := []peer.AddrInfo{}
 		for i, p := range targets {
 			if ctx.Err() != nil {
 				return
 			}
-			if i >= 8 || len(successes) >= 3 {
+			if i >= min(8, m.config.Resources.Peers) || len(successes) >= 3 {
 				break
 			}
 			if err := m.pull(ctx, p); err == nil {
+				if len(p.Addrs) == 0 {
+					p.Addrs = m.h.Peerstore().Addrs(p.ID)
+				}
 				successes = append(successes, p)
 			} else {
 				slog.Debug("catalog unavailable", "peer", p.ID, "err", err)
@@ -455,9 +472,19 @@ func (m *mesh) syncLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-m.trigger:
-		case <-time.After(40 * time.Second):
+		case <-time.After(m.interval(len(successes), m.resolver.importCount.Load() > before)):
 		}
 	}
+}
+func (m *mesh) advertisement() string {
+	var relays []string
+	for _, a := range m.addresses() {
+		if strings.Contains(a, "/p2p-circuit") {
+			relays = append(relays, a)
+		}
+	}
+	sort.Strings(relays)
+	return network.Reachability(m.reach.Load()).String() + strings.Join(relays, ",")
 }
 func (m *mesh) addresses() []string {
 	var result []string

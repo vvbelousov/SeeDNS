@@ -1,12 +1,13 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,12 +23,19 @@ type cacheEntry struct {
 	packet []byte
 	until  int64
 	shared bool
+	source string
 }
 type resolver struct {
-	importCount                      atomic.Uint64
-	db                               *pebble.DB
-	roots                            []*dns.DS
-	upstream                         string
+	importCount atomic.Uint64
+	db          *pebble.DB
+	roots       []*dns.DS
+	cfg         Config
+	pool        []*upstream
+	stats       *statistics
+	trust       *trustCache
+	hot         map[string]uint64
+	bytes       int64
+
 	allowed                          map[string]bool
 	mu                               sync.RWMutex
 	private                          map[string]cacheEntry
@@ -41,9 +49,16 @@ func metric(name string) prometheus.Counter {
 	return prometheus.NewCounter(prometheus.CounterOpts{Name: "seedns_" + name + "_total", Help: "SeeDNS " + name})
 }
 func newResolver(db *pebble.DB, c Config, roots []*dns.DS) *resolver {
-	r := &resolver{db: db, roots: roots, upstream: c.DoH, allowed: map[string]bool{}, private: map[string]cacheEntry{}, shared: map[string]cacheEntry{}, requests: metric("requests"), hits: metric("cache_hits"), imports: metric("peer_imports"), invalid: metric("rejected_proofs"), slots: make(chan struct{}, 32)}
+	r := &resolver{db: db, roots: roots, cfg: c, stats: newStatistics(db), hot: map[string]uint64{}, trust: newTrust(c), allowed: map[string]bool{}, private: map[string]cacheEntry{}, shared: map[string]cacheEntry{}, requests: metric("requests"), hits: metric("cache_hits"), imports: metric("peer_imports"), invalid: metric("rejected_proofs"), slots: make(chan struct{}, 32)}
+	if r.cfg.Resources.ram == 0 {
+		_ = r.cfg.Resources.defaults()
+	}
+	for _, raw := range c.endpoints() {
+		u, _ := url.Parse(raw)
+		r.pool = append(r.pool, &upstream{raw: raw, info: endpointInfo{Address: u.Scheme + "://" + u.Host, State: "unknown"}})
+	}
 	for _, name := range c.Catalog {
-		for _, typ := range []uint16{dns.TypeA, dns.TypeAAAA} {
+		for _, typ := range c.types() {
 			k := key(name, typ)
 			r.allowed[k] = true
 			if b, closer, e := db.Get([]byte(k)); e == nil {
@@ -67,6 +82,7 @@ func (r *resolver) accept(p Proof, persist, remote bool) bool {
 	m, until, err := verify(p, r.roots, time.Now())
 	if err != nil {
 		r.invalid.Inc()
+		r.stats.bogus.Add(1)
 		return false
 	}
 	p.Until = until
@@ -76,10 +92,13 @@ func (r *resolver) accept(p Proof, persist, remote bool) bool {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.shared[k].until >= until {
+	if r.shared[k].until >= until || r.bytes+int64(len(b)-len(r.shared[k].packet)) > r.cfg.Resources.ram/4 {
 		return false
 	}
 	if persist {
+		if r.db.Metrics().DiskSpaceUsage()+maxProof > uint64(r.cfg.Resources.disk) {
+			return false
+		}
 		p.Chain = append([][]byte(nil), p.Chain...)
 		// Strip unrelated sections before storage and redistribution.
 		for i, packet := range p.Chain {
@@ -101,7 +120,14 @@ func (r *resolver) accept(p Proof, persist, remote bool) bool {
 			return false
 		}
 	}
-	r.shared[k] = cacheEntry{b, until, true}
+	source := "upstream"
+	if remote {
+		source = "p2p"
+	} else if !persist {
+		source = "disk"
+	}
+	r.bytes += int64(len(b) - len(r.shared[k].packet))
+	r.shared[k] = cacheEntry{b, until, true, source}
 	if remote {
 		r.imports.Inc()
 		r.importCount.Add(1)
@@ -111,47 +137,8 @@ func (r *resolver) accept(p Proof, persist, remote bool) bool {
 
 var httpClient = &http.Client{Timeout: 6 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
-func (r *resolver) query(ctx context.Context, name string, t uint16, do bool) ([]byte, error) {
-	if r.upstream == "off" {
-		return nil, fmt.Errorf("offline")
-	}
-	q := new(dns.Msg)
-	q.SetQuestion(name, t)
-	q.Id = 0
-	if do {
-		q.SetEdns0(1232, true)
-	}
-	wire, e := q.Pack()
-	if e != nil {
-		return nil, e
-	}
-	req, e := http.NewRequestWithContext(ctx, "POST", r.upstream, bytes.NewReader(wire))
-	if e != nil {
-		return nil, e
-	}
-	req.Header.Set("Accept", "application/dns-message")
-	req.Header.Set("Content-Type", "application/dns-message")
-	res, e := httpClient.Do(req)
-	if e != nil {
-		return nil, e
-	}
-	defer res.Body.Close()
-	if res.StatusCode != 200 {
-		return nil, fmt.Errorf("DoH HTTP %d", res.StatusCode)
-	}
-	raw, e := io.ReadAll(io.LimitReader(res.Body, 65536))
-	if e != nil {
-		return nil, e
-	}
-	var m dns.Msg
-	if len(raw) > 65535 || m.Unpack(raw) != nil || !m.Response || m.Truncated || m.Id != 0 || len(m.Question) != 1 || m.Question[0] != q.Question[0] {
-		return nil, invalid
-	}
-	return raw, nil
-}
-
 func (r *resolver) warm(ctx context.Context) bool {
-	if r.upstream == "off" {
+	if len(r.pool) == 0 {
 		return false
 	}
 	changed := false
@@ -162,19 +149,20 @@ func (r *resolver) warm(ctx context.Context) bool {
 			return b, nil
 		}
 		b, err := r.query(ctx, n, t, true)
-		if err == nil {
+		if err == nil && (t == dns.TypeDNSKEY || t == dns.TypeDS) && len(memo) < 512 && len(b) <= 16384 {
 			memo[k] = b
 		}
 		return b, err
 	}
-	for k := range r.allowed {
+	for _, k := range r.priorities() {
 		if ctx.Err() != nil {
 			break
 		}
 		r.mu.RLock()
 		until := r.shared[k].until
+		hot := r.hot[k]
 		r.mu.RUnlock()
-		if until > time.Now().Unix()+45 {
+		if until > time.Now().Unix()+15+int64(min(hot, 45)) {
 			continue
 		}
 		name, t := splitKey(k)
@@ -183,18 +171,100 @@ func (r *resolver) warm(ctx context.Context) bool {
 			changed = true
 		}
 	}
-	return changed
+	return r.warmTrusted(ctx) || changed
 }
 func splitKey(k string) (string, uint16) {
 	parts := strings.Split(k, "/")
-	if parts[2] == "1" {
-		return parts[1], dns.TypeA
+	v, _ := strconv.ParseUint(parts[2], 10, 16)
+	return parts[1], uint16(v)
+}
+func (r *resolver) priorities() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	keys := make([]string, 0, len(r.allowed))
+	for k := range r.allowed {
+		keys = append(keys, k)
 	}
-	return parts[1], dns.TypeAAAA
+	sort.Slice(keys, func(i, j int) bool {
+		a, b := keys[i], keys[j]
+		if r.shared[a].until != r.shared[b].until {
+			return r.shared[a].until < r.shared[b].until
+		}
+		return r.hot[a] > r.hot[b]
+	})
+	for k, h := range r.hot {
+		r.hot[k] = h / 2
+	}
+	return keys
 }
 
-func (r *resolver) answer(ctx context.Context, q *dns.Msg) *dns.Msg {
+// Validate exact positive sets on demand, without writing the question to disk
+// or adding it to the public inventory. Unsupported answers retain upstream trust.
+func (r *resolver) resolve(ctx context.Context, n string, t uint16, do bool) (cacheEntry, error) {
+	local := r.cfg.local(n) != ""
+	raw, err := r.query(ctx, n, t, do || (!local && portable[t]))
+	if err != nil {
+		return cacheEntry{}, err
+	}
+	var m dns.Msg
+	if m.Unpack(raw) != nil {
+		return cacheEntry{}, invalid
+	}
+	entry := cacheEntry{packet: raw, source: "upstream"}
+	if local {
+		entry.source = "local"
+	} else {
+		if !safeRecords(m.Answer) || !safeRecords(m.Ns) {
+			r.stats.reject()
+			return cacheEntry{}, invalid
+		}
+		if portable[t] && m.Rcode == 0 && len(m.Answer) > 0 {
+			verified, e := r.verifiedAnswer(ctx, n, t, &m)
+			if e == invalid {
+				r.invalid.Inc()
+				r.stats.bogus.Add(1)
+				return cacheEntry{}, invalid
+			}
+			if e == nil && verified.shared {
+				return verified, nil
+			}
+		}
+	}
+	if m.Rcode == 0 && len(m.Answer) > 0 {
+		ttl := uint32(300)
+		for _, rr := range m.Answer {
+			ttl = min(ttl, rr.Header().Ttl)
+		}
+		entry.until = time.Now().Unix() + int64(ttl)
+	}
+	return entry, nil
+}
+func (r *resolver) putPrivate(k string, e cacheEntry) {
+	if e.until <= time.Now().Unix() {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.bytes -= int64(len(r.private[k].packet))
+	delete(r.private, k)
+	for len(r.private) > 0 && (len(r.private) >= int(r.cfg.Resources.ram>>13) || r.bytes+int64(len(e.packet)) > r.cfg.Resources.ram/4) {
+		for old, item := range r.private {
+			r.bytes -= int64(len(item.packet))
+			delete(r.private, old)
+			break
+		}
+	}
+	if r.bytes+int64(len(e.packet)) <= r.cfg.Resources.ram/4 {
+		r.private[k] = e
+		r.bytes += int64(len(e.packet))
+	}
+}
+func (r *resolver) answer(ctx context.Context, q *dns.Msg) (out *dns.Msg) {
+	start := time.Now()
 	r.requests.Inc()
+	source := "error"
+	cached := false
+	defer func() { r.stats.record(start, source, cached, out.Rcode) }()
 	fail := func(code int) *dns.Msg { m := new(dns.Msg); m.SetRcode(q, code); m.AuthenticatedData = false; return m }
 	if len(q.Question) != 1 || q.Opcode != dns.OpcodeQuery || q.Response {
 		return fail(dns.RcodeFormatError)
@@ -202,22 +272,33 @@ func (r *resolver) answer(ctx context.Context, q *dns.Msg) *dns.Msg {
 	question := q.Question[0]
 	name := strings.ToLower(question.Name)
 	typ := question.Qtype
-	if question.Qclass != dns.ClassINET || typ == dns.TypeAXFR || typ == dns.TypeIXFR || typ == dns.TypeANY {
+	if question.Qclass != dns.ClassINET || typ == dns.TypeAXFR || typ == dns.TypeIXFR || typ == dns.TypeANY || special(name) && r.cfg.local(name) == "" {
+		r.stats.reject()
 		return fail(dns.RcodeRefused)
 	}
 	do := q.IsEdns0() != nil && q.IsEdns0().Do()
 	k := key(name, typ)
 	priv := fmt.Sprintf("%s/%t", k, do)
 	now := time.Now().Unix()
-	r.mu.RLock()
+	r.mu.Lock()
+	if r.allowed[k] {
+		r.hot[k]++
+	}
 	entry := r.shared[k]
+	if entry.until <= now {
+		entry = r.alias(name, typ, now)
+	}
 	if entry.until <= now {
 		entry = r.private[priv]
 	}
-	r.mu.RUnlock()
-	cached := entry.until > now
+	r.mu.Unlock()
+	cached = entry.until > now
 	if cached {
 		r.hits.Inc()
+		source = "cache"
+		if entry.source == "p2p" {
+			source = "p2p"
+		}
 	} else {
 		v, err, _ := r.group.Do(priv, func() (any, error) {
 			select {
@@ -226,34 +307,26 @@ func (r *resolver) answer(ctx context.Context, q *dns.Msg) *dns.Msg {
 			default:
 				return nil, fmt.Errorf("busy")
 			}
-			return r.query(ctx, name, typ, do)
+			return r.resolve(ctx, name, typ, do)
 		})
 		if err != nil {
-			return fail(dns.RcodeServerFailure)
+			if err == invalid || r.cfg.local(name) != "" {
+				return fail(dns.RcodeServerFailure)
+			}
+			entry = r.trust.lookup(k)
+			if entry.until <= time.Now().Unix() {
+				return fail(dns.RcodeServerFailure)
+			}
+			source = "trusted"
+		} else {
+			entry = v.(cacheEntry)
+			source = entry.source
+			r.putPrivate(priv, entry)
 		}
-		entry.packet = v.([]byte)
 	}
 	var m dns.Msg
 	if m.Unpack(entry.packet) != nil {
 		return fail(dns.RcodeServerFailure)
-	}
-	if !cached && m.Rcode == 0 && len(m.Answer) > 0 {
-		ttl := uint32(300)
-		for _, rr := range m.Answer {
-			ttl = min(ttl, rr.Header().Ttl)
-		}
-		if ttl > 0 {
-			entry.until = now + int64(ttl)
-			r.mu.Lock()
-			if len(r.private) >= 4096 {
-				for old := range r.private {
-					delete(r.private, old)
-					break
-				}
-			}
-			r.private[priv] = entry
-			r.mu.Unlock()
-		}
 	}
 	m.Id = q.Id
 	m.Question = q.Question
@@ -261,14 +334,33 @@ func (r *resolver) answer(ctx context.Context, q *dns.Msg) *dns.Msg {
 	m.RecursionDesired = q.RecursionDesired
 	m.Authoritative = false
 	m.AuthenticatedData = entry.shared && (do || q.AuthenticatedData)
-	if entry.shared && !do {
-		m.Answer = m.Answer[:len(m.Answer)-1]
+	if !do && typ != dns.TypeRRSIG {
+		strip := func(rrs []dns.RR) []dns.RR {
+			keep := rrs[:0]
+			for _, rr := range rrs {
+				switch rr.Header().Rrtype {
+				case dns.TypeRRSIG, dns.TypeNSEC, dns.TypeNSEC3:
+					if typ != rr.Header().Rrtype {
+						continue
+					}
+				}
+				keep = append(keep, rr)
+			}
+			return keep
+		}
+		m.Answer = strip(m.Answer)
+		m.Ns = strip(m.Ns)
+	}
+	if entry.until > 0 {
+		remaining := entry.until - time.Now().Unix()
+		if remaining < 0 || remaining == 0 && (cached || entry.shared || source == "trusted") {
+			return fail(dns.RcodeServerFailure)
+		}
+		for _, rr := range m.Answer {
+			rr.Header().Ttl = min(rr.Header().Ttl, uint32(remaining))
+		}
 	}
 	if cached {
-		remaining := uint32(entry.until - now)
-		for _, rr := range m.Answer {
-			rr.Header().Ttl = min(rr.Header().Ttl, remaining)
-		}
 		m.Ns = nil
 	}
 	m.Extra = nil
@@ -278,6 +370,11 @@ func (r *resolver) answer(ctx context.Context, q *dns.Msg) *dns.Msg {
 	return &m
 }
 func (r *resolver) ServeDNS(w dns.ResponseWriter, q *dns.Msg) {
+	if !r.cfg.allow(w.RemoteAddr()) {
+		r.stats.reject()
+		_ = w.WriteMsg(new(dns.Msg).SetRcode(q, dns.RcodeRefused))
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
 	defer cancel()
 	m := r.answer(ctx, q)

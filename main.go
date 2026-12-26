@@ -8,10 +8,11 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/url"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -23,22 +24,30 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const version = "0.1.0-alpha.1"
+const version = "0.2.0"
 
 //go:embed index.html
 var page []byte
 
 type Config struct {
-	Data    string   `yaml:"data"`
-	Mode    string   `yaml:"mode"`
-	DoH     string   `yaml:"doh"`
-	DNS     string   `yaml:"dns"`
-	UI      string   `yaml:"ui"`
-	Relay   bool     `yaml:"relay"`
-	Peers   []string `yaml:"peers"`
-	Listen  []string `yaml:"listen"`
-	Catalog []string `yaml:"catalog"`
-	lab     bool
+	Data      string            `yaml:"data"`
+	Mode      string            `yaml:"mode"`
+	DoH       string            `yaml:"doh"`
+	DNS       string            `yaml:"dns"`
+	UI        string            `yaml:"ui"`
+	Relay     bool              `yaml:"relay"`
+	Peers     []string          `yaml:"peers"`
+	Listen    []string          `yaml:"listen"`
+	Catalog   []string          `yaml:"catalog"`
+	LAN       []string          `yaml:"lan"`
+	ACL       []string          `yaml:"acl"`
+	Forward   map[string]string `yaml:"forward"`
+	Upstreams []string          `yaml:"upstreams"`
+	Types     []string          `yaml:"types"`
+	Trust     Trust             `yaml:"trust"`
+	Resources Resources         `yaml:"resources"`
+	networks  []netip.Prefix
+	lab       bool
 }
 
 func config() (Config, error) {
@@ -67,54 +76,22 @@ func config() (Config, error) {
 	if s, ok := os.LookupEnv("SEEDNS_PEERS"); ok {
 		c.Peers = strings.Fields(strings.ReplaceAll(s, ",", " "))
 	}
-	if c.Mode != "public" && c.Mode != "private" {
-		return c, fmt.Errorf("mode must be public or private")
-	}
-	if len(c.Listen) == 0 || len(c.Peers) > 8 || len(c.Catalog) > 16 || c.Data == "" {
-		return c, fmt.Errorf("invalid configuration size")
-	}
-	for _, addr := range []string{c.UI, c.DNS} {
-		host, _, e := net.SplitHostPort(addr)
-		if e != nil || !net.ParseIP(host).IsLoopback() {
-			return c, fmt.Errorf("loopback listeners only: %s", addr)
-		}
-	}
-	if u, e := url.Parse(c.DoH); c.DoH != "off" && (e != nil || u.Scheme != "https" || u.Host == "" || u.User != nil) {
-		return c, fmt.Errorf("doh must be HTTPS or off")
-	}
-	for i, n := range c.Catalog {
-		n = strings.ToLower(dns.Fqdn(n))
-		l, valid := dns.IsDomainName(n)
-		if !valid || l < 2 || l > 5 || strings.ContainsAny(n, "/*\\") {
-			return c, fmt.Errorf("invalid catalog domain %q", n)
-		}
-		c.Catalog[i] = n
-	}
-	return c, nil
+	override(&c)
+	err = c.validate()
+	return c, err
 }
 
 func (m *mesh) dashboard() http.Handler {
 	mux := http.NewServeMux()
 	reg := prometheus.NewRegistry()
 	r := m.resolver
-	reg.MustRegister(r.requests, r.hits, r.invalid, r.imports)
+	reg.MustRegister(r.requests, r.hits, r.invalid, r.imports, r.stats.latency, r.stats.sources, r.stats.rejects)
+	m.metrics(reg)
 	mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
 	mux.HandleFunc("/v1/status", func(w http.ResponseWriter, _ *http.Request) {
-		m.lock.Lock()
-		last := m.lastPull
-		known := len(m.known)
-		m.lock.Unlock()
-		count := 0
-		r.mu.RLock()
-		for _, e := range r.shared {
-			if e.until > time.Now().Unix() {
-				count++
-			}
-		}
-		r.mu.RUnlock()
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"version": version, "imports": r.importCount.Load(), "mode": m.config.Mode, "id": m.h.ID().String(), "addresses": m.addresses(), "routing": m.router.RoutingTable().Size(), "neighbors": known, "topicPeers": len(m.topic.ListPeers()), "lastSnapshot": last, "verified": count, "catalog": len(r.allowed), "dns": m.config.DNS})
+		_ = json.NewEncoder(w).Encode(m.status())
 	})
 	mux.HandleFunc("/{$}", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -140,12 +117,15 @@ func run() error {
 	if e != nil {
 		return e
 	}
+	debug.SetMemoryLimit(c.Resources.ram)
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer cancel()
 	if e = os.MkdirAll(c.Data, 0700); e != nil {
 		return e
 	}
-	db, e := pebble.Open(filepath.Join(c.Data, "catalog"), &pebble.Options{MaxOpenFiles: 64})
+	cache := pebble.NewCache(c.Resources.ram / 32)
+	defer cache.Unref()
+	db, e := pebble.Open(filepath.Join(c.Data, "catalog"), &pebble.Options{MaxOpenFiles: 64, Cache: cache, MemTableSize: 2 << 20})
 	if e != nil {
 		return e
 	}
@@ -155,12 +135,16 @@ func run() error {
 	if e != nil {
 		return e
 	}
+	defer r.stats.save(db)
 	defer m.close()
-	errs := make(chan error, 3)
-	for _, proto := range []string{"udp", "tcp"} {
-		server := &dns.Server{Addr: c.DNS, Net: proto, Handler: r, UDPSize: 4096, ReadTimeout: 5 * time.Second, WriteTimeout: 8 * time.Second}
-		go func() { errs <- server.ListenAndServe() }()
-		defer server.Shutdown()
+	m.run(func() { r.control(m.ctx) })
+	errs := make(chan error, 3+2*len(c.LAN))
+	for _, addr := range append([]string{c.DNS}, c.LAN...) {
+		for _, proto := range []string{"udp", "tcp"} {
+			server := &dns.Server{Addr: addr, Net: proto, Handler: r, UDPSize: 4096, ReadTimeout: 5 * time.Second, WriteTimeout: 8 * time.Second}
+			go func() { errs <- server.ListenAndServe() }()
+			defer server.Shutdown()
+		}
 	}
 	admin := &http.Server{Addr: c.UI, Handler: m.dashboard(), ReadHeaderTimeout: 4 * time.Second, WriteTimeout: 8 * time.Second, IdleTimeout: 30 * time.Second}
 	go func() { errs <- admin.ListenAndServe() }()
@@ -174,7 +158,11 @@ func run() error {
 	}
 }
 func main() {
-	if e := run(); e != nil {
+	action := run
+	if len(os.Args) > 1 {
+		action = cli
+	}
+	if e := action(); e != nil {
 		slog.Error("startup", "error", e)
 		os.Exit(1)
 	}

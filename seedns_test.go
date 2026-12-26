@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto"
-	"net"
 	"path/filepath"
 	"testing"
 	"time"
@@ -14,9 +13,12 @@ import (
 )
 
 func fixture(t *testing.T) (Proof, []*dns.DS) {
+	return signedFixture(t, "example.test.", "A 192.0.2.42")
+}
+func signedFixture(t *testing.T, name, record string) (Proof, []*dns.DS) {
 	t.Helper()
 	now := time.Now()
-	p := Proof{Name: "example.test.", Type: dns.TypeA, Until: now.Unix() + 80}
+	p := Proof{Name: name, Type: dns.TypeA, Until: now.Unix() + 80}
 	var root *dns.DS
 	var parent *dns.DNSKEY
 	var parentSigner crypto.Signer
@@ -34,7 +36,7 @@ func fixture(t *testing.T) (Proof, []*dns.DS) {
 		}
 		p.Chain = append(p.Chain, b)
 	}
-	for _, zone := range []string{".", "test.", p.Name} {
+	for _, zone := range []string{".", "test.", "example.test."} {
 		k := &dns.DNSKEY{Hdr: dns.RR_Header{Name: zone, Rrtype: dns.TypeDNSKEY, Class: 1, Ttl: 120}, Protocol: 3, Flags: 257, Algorithm: dns.ED25519}
 		signer, e := k.Generate(256)
 		if e != nil {
@@ -50,7 +52,12 @@ func fixture(t *testing.T) (Proof, []*dns.DS) {
 		parentSigner = signer.(crypto.Signer)
 		sign(k, parent, parentSigner)
 	}
-	sign(&dns.A{Hdr: dns.RR_Header{Name: p.Name, Rrtype: 1, Class: 1, Ttl: 120}, A: net.ParseIP("192.0.2.42")}, parent, parentSigner)
+	answer, e := dns.NewRR(name + " 120 IN " + record)
+	if e != nil {
+		t.Fatal(e)
+	}
+	p.Type = answer.Header().Rrtype
+	sign(answer, parent, parentSigner)
 	return p, []*dns.DS{root}
 }
 

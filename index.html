@@ -1,40 +1,88 @@
 <!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SeeDNS · Local node</title>
+<title>SeeDNS · Node overview</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#f4f6ef;color:#143933;font:15px system-ui,sans-serif}
-main{width:min(1040px,91vw);margin:auto}header,.row,section,footer{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
-header{height:94px;border-bottom:1px solid #c9d6cb}strong{font-size:27px;letter-spacing:-1.6px}
-aside{margin-left:auto;background:#dde6de;border-radius:20px;padding:7px 14px;font-size:13px;font-weight:600}
-h1{font-size:clamp(28px,5vw,47px);letter-spacing:-1.8px;margin:32px 0 10px}
-p,small,dt,footer{color:#486358;line-height:1.55}small{font-size:13px}
-section{margin:24px 0;align-items:stretch}article,.detail{border-radius:16px;background:white;border:1px solid #d5dfd4;padding:22px}
-article{flex:1;min-width:170px}article:first-child{background:#123d34;color:#c5f477}article:first-child small{color:#d2eddf}
-b{display:block;font:500 37px ui-monospace,monospace;letter-spacing:-2px;margin-top:12px}
-dl{display:grid;grid-template-columns:150px 1fr;gap:16px;margin:0}dd{font:14px ui-monospace,monospace;overflow-wrap:anywhere;min-width:0;margin:0}
+*{box-sizing:border-box}body{margin:0;background:#f4f6ef;color:#143933;font:14px system-ui,sans-serif}
+main{width:min(1140px,93vw);margin:auto}header,.row,section,footer{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+header{height:80px;border-bottom:1px solid #c9d6cb}strong{font-size:27px;letter-spacing:-1.6px}
+aside,select{margin-left:auto;background:#dde6de;border-radius:20px;padding:7px 14px;font-size:13px;font-weight:600;border:0;color:inherit}
+h1{font-size:clamp(28px,5vw,39px);letter-spacing:-1.8px;margin:24px 0 6px}
+h2{font-size:17px;margin:0;letter-spacing:-.4px}
+p,small,dt,footer,th{color:#486358;line-height:1.55}small{font-size:13px}p{margin:8px 0 14px}
+section{margin:15px 0;align-items:stretch}article,.detail{border-radius:16px;background:white;border:1px solid #d5dfd4;padding:20px;min-width:0}
+article{flex:1;min-width:155px}.cards article:first-child{background:#123d34;color:#c5f477}.cards article:first-child small{color:#d2eddf}
+b{display:block;font:500 32px ui-monospace,monospace;letter-spacing:-1.5px;margin-top:8px}
+dl{display:grid;grid-template-columns:135px 1fr;gap:9px;margin:15px 0 0}dd{font:13px/1.5 ui-monospace,monospace;overflow-wrap:anywhere;min-width:0;margin:0}
 footer{padding:20px 4px;font-size:13px}a{color:#19564a}footer span{margin-right:auto}.up{background:#d7f0ab}.down{background:#ffdfbe}
-@media(max-width:620px){dl{grid-template-columns:1fr;gap:8px}article{min-width:135px;padding:14px}small{font-size:12px}b{font-size:30px}dd{margin-bottom:8px}}
+.scroll{overflow:auto}table{border-collapse:collapse;width:100%;margin-top:12px;font:13px ui-monospace,monospace;white-space:nowrap}td,th{text-align:left;padding:10px 12px 10px 0;border-top:1px solid #e6ebe7}th{font:500 13px system-ui}
+#plot,#map{display:block;width:100%;height:192px}#map{background:radial-gradient(#d0ded4 1px,transparent 1px);background-size:16px 16px}
+#chart{flex:1.55}.legend{display:flex;justify-content:space-between;font-size:12px;color:#49635b;gap:12px;flex-wrap:wrap}
+#period{cursor:pointer}.muted{color:#658174}.dot{color:#268276}.light{color:#8eac32}.warn{color:#a44920}
+@media(max-width:850px){section:not(.cards){display:grid;grid-template-columns:100%}.cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}article,.detail{padding:15px;min-width:0}b{font-size:27px}}
+@media(max-width:530px){dl{grid-template-columns:1fr;gap:4px}dd{margin-bottom:6px}small{font-size:12px}section{gap:9px}header{gap:7px}aside{font-size:11px;padding:7px 9px}}
 </style>
 <main><header><svg width="41" height="41" viewBox="0 0 44 44" aria-hidden="true"><rect width="44" height="44" rx="14" fill="#143933"/><path d="M5 22Q22 1 39 22Q22 43 5 22Z" fill="#c5f477"/><circle cx="22" cy="22" r="7" fill="#143933"/><circle cx="25" cy="19" r="2" fill="white"/></svg><strong>SeeDNS</strong><aside id="state" role="status">Connecting</aside></header>
-<h1>Local node</h1><p id="caption">Reading local status…</p>
-<section><article><small>Verified records</small><b id="verified">—</b></article><article><small>SeeDNS topic peers</small><b id="peers">—</b></article><article><small>DHT routing peers</small><b id="routes">—</b></article><article><small>Peer imports</small><b id="imports">—</b></article></section>
-<div class="detail"><dl><dt>DNS endpoint</dt><dd id="dns"></dd><dt>Last peer snapshot</dt><dd id="last"></dd><dt>Peer ID</dt><dd id="id"></dd><dt>Listen addresses</dt><dd id="addr"></dd></dl></div>
+<h1>Node overview</h1><p id="caption">Reading local status…</p>
+<section class="cards"><article><small>DNSSEC catalog</small><b id="verified">—</b></article><article><small>Peer imports</small><b id="imports">—</b></article><article><small>DNS queries</small><b id="queries">—</b></article><article><small>Cache hit ratio</small><b id="hits">—</b></article></section>
+<section><article id="chart"><div class="row"><h2>DNS activity</h2><select id="period" aria-label="Time range"><option value="hour">Last hour</option><option value="day">Last day</option><option value="week">Last week</option><option value="month">Last 30 days</option></select></div>
+<svg id="plot" role="img" aria-label="Queries and cache hits"></svg>
+<div class="legend"><span id="from"></span><span><span class="dot">■ Queries</span>　<span class="light">■ Cache hits</span></span><span>Now</span></div></article>
+<article><div class="row"><h2>Local topology</h2><small id="nat"></small></div>
+<svg id="map" role="img" aria-label="Connected SeeDNS neighbors"></svg><div class="legend" id="links"></div></article></section>
+<div class="detail"><div class="row"><h2>SeeDNS peers</h2><small id="summary"></small></div><div class="scroll"><table><thead><tr><th>Peer ID</th><th>Transport</th><th>Connection</th><th>RTT</th><th>Received</th><th>Sent</th><th>Imports</th><th>Last exchange</th></tr></thead><tbody id="peers"></tbody></table></div></div>
+<section><article><h2>Resolver</h2><dl id="resolver"></dl></article><article><h2>Peer network</h2><dl id="network"></dl></article></section>
+<div class="detail"><h2>Upstreams</h2><div class="scroll"><table><thead><tr><th>Endpoint</th><th>Health</th><th>Latency</th><th>Success</th><th>Failure</th></tr></thead><tbody id="ups"></tbody></table></div></div>
+<section><article><h2>Node settings</h2><dl id="settings"></dl></article></section>
 <footer><span id="v"></span><a href="/v1/status">JSON</a><a href="/metrics">Prometheus</a></footer></main>
 <script>
-const put=(id,v)=>document.getElementById(id).textContent=v
+const el=id=>document.getElementById(id),put=(id,v)=>el(id).textContent=v,fmt=v=>v.toLocaleString(),ms=v=>v<0?'Pending':v.toFixed(2)+' ms'
+const bytes=v=>v>1048576?(v/1048576).toFixed(1)+' MiB':v>1024?(v/1024).toFixed(1)+' KiB':v+' B'
+const stamp=t=>t.startsWith('0001')?'Pending':new Date(t).toLocaleString()
+function tag(root,name,text){const a=document.createElement(name);a.textContent=text;root.append(a);return a}
+function table(id,rows,empty){const root=el(id);root.replaceChildren()
+ if(!rows.length)tag(tag(root,'tr',''),'td',empty).colSpan=8
+ for(const cells of rows){const row=tag(root,'tr','');for(const value of cells){const td=tag(row,'td',value);if(String(value).length>42){td.title=value;td.textContent=value.slice(0,6)+'…'+value.slice(-8)}}}}
+function details(id,values){const root=el(id);root.replaceChildren();for(const [k,v] of Object.entries(values)){tag(root,'dt',k);tag(root,'dd',v)}}
+function svg(root,type,attrs,text=''){const e=document.createElementNS('http://www.w3.org/2000/svg',type);for(const [k,v] of Object.entries(attrs))e.setAttribute(k,v);e.textContent=text;root.append(e);return e}
+let data
+function draw(){
+ if(!data)return
+ const p=el('plot'),h=data.statistics.history[el('period').value],top=Math.max(1,...h.map(v=>v.queries)),w=p.clientWidth
+ p.replaceChildren();const step=(w-42)/h.length
+ for(let i=0;i<5;i++){const y=24+i*37;svg(p,'path',{d:'M38 '+y+' H'+w,stroke:'#e1e9e3'});svg(p,'text',{x:0,y:y+4,fill:'#658174','font-size':11},String(+(top*(4-i)/4).toFixed(1)))}
+ h.forEach((v,i)=>{for(const key of ['queries','hits']){
+ const height=148*v[key]/top
+ const a=svg(p,'rect',{x:38+i*step,y:172-height,width:Math.max(1,step*.86),height,fill:key=='hits'?'#afcf53':'#268276'})
+ svg(a,'title',{},new Date(v.time*1000).toLocaleString()+' · '+v.queries+' queries · '+v.hits+' hits')}})
+ if(!h.some(v=>v.queries))svg(p,'text',{x:w/2,y:84,'text-anchor':'middle',fill:'#486358'},'No requests during this period')
+ put('from',new Date(h[0].time*1000).toLocaleString())
+ const map=el('map'),cx=map.clientWidth/2,neighbors=data.peers.filter(v=>v.connection!='offline').slice(0,12)
+ map.replaceChildren()
+ neighbors.forEach((v,i)=>{const a=i*2*Math.PI/neighbors.length,x=cx+Math.cos(a)*cx*.71,y=96+Math.sin(a)*74
+ svg(map,'line',{x1:cx,y1:96,x2:x,y2:y,stroke:'#639384','stroke-width':2,'stroke-dasharray':v.connection=='relay'?'4 4':'none'})
+ const g=svg(map,'g',{});svg(g,'circle',{cx:x,cy:y,r:8,fill:v.connection=='relay'?'#ec9e5e':'#268276'});svg(g,'title',{},v.id)
+ svg(g,'text',{x,y:y+19,'text-anchor':'middle','font-size':11,fill:'#143933'},v.id.slice(-5))})
+ svg(map,'circle',{cx,cy:96,r:22,fill:'#143933'});svg(map,'text',{x:cx,y:100,'text-anchor':'middle',fill:'#c5f477','font-size':12},'You')
+ if(!neighbors.length)svg(map,'text',{x:cx,y:145,'text-anchor':'middle',fill:'#486358'},'No active snapshot peers')
+}
+el('period').onchange=draw;window.onresize=draw
 async function refresh(){
-const state=document.getElementById('state')
-try{
+ try{
  const res=await fetch('/v1/status',{signal:AbortSignal.timeout(3500)})
  if(!res.ok)throw Error()
- const n=await res.json()
- put('state','● '+n.mode+' · running');state.className='up'
- put('verified',n.verified+'/'+n.catalog);put('peers',n.topicPeers);put('routes',n.routing);put('imports',n.imports)
- put('dns',n.dns);put('id',n.id);put('last',n.lastSnapshot.startsWith('0001')?'No snapshots received':new Date(n.lastSnapshot).toLocaleString())
- put('addr',(n.addresses||[]).map(a=>a.split('/p2p/')[0]).join('   ')||'No addresses')
- put('v','SeeDNS '+n.version+' · '+new Date().toLocaleTimeString())
- put('caption',n.topicPeers?'Peer snapshots carry signed DNS data. Private lookups stay outside the mesh.':'Looking for SeeDNS peers. DHT routing peers are not DNS providers.')
-}catch{put('state','● Connection lost');state.className='down';put('caption','Showing the last known status.')}
-setTimeout(refresh,5000)}
+ const n=data=await res.json(),s=n.statistics,c=n.cache,t=n.network,r=n.resources
+ put('state','● '+n.mode+' · '+n.state);el('state').className=n.state=='online'?'up':'down'
+ put('caption',({isolated:'No healthy upstream or recent peer connection. Cached answers may still be available.',degraded:'Upstream available. Waiting for a recent snapshot from a connected peer.',online:'Upstream and peer exchange are available.', 'mesh-only':'No healthy upstream. Only cached and peer data are available for public names.'})[n.state])
+ put('verified',n.verified+'/'+n.catalog);put('queries',fmt(s.queries));put('hits',(100*s.hitRatio).toFixed(1)+'%');put('imports',fmt(n.imports))
+ put('nat','AutoNAT · '+t.reachability);put('links',t.direct+' direct · '+t.relayed+' relay · '+n.routing+' DHT'+(t.direct+t.relayed>12?' · showing 12':''))
+ put('summary',n.topicPeers+' topic peers · '+n.neighbors+' discovered')
+ table('peers',n.peers.map(v=>[v.id,v.transport||'—',v.connection+' '+v.direction,v.rttMs?ms(v.rttMs):'—',bytes(v.received),bytes(v.sent),v.imports,stamp(v.last)]),'No exchange yet. DHT nodes only provide routing.')
+ table('ups',n.upstreams.map(v=>[v.address,v.state,v.success?ms(v.latencyMs):'—',v.success,v.failures]),'Upstreams disabled')
+ details('resolver',{'Mean / P95 / P99':[s.avgMs,s.p95Ms,s.p99Ms].map(ms).join(' / '),'Peer answers':s.p2p,'Upstream / local':(s.sources.upstream||0)+' / '+(s.sources.local||0),'Rejected / bogus':s.rejected+' / '+s.bogus,'Fresh / DB size':c.entries+' / '+bytes(c.dbBytes),'Trust levels':Object.entries(c.levels).map(([k,v])=>k+' '+v).join(' · ')})
+ details('network',{'First snapshot':ms(t.firstSnapshotMs),'First import':ms(t.firstImportMs),'Last snapshot':stamp(n.lastSnapshot),'Pulls / failed':t.attempts+' / '+t.failures,'Received / sent':bytes(t.received)+' / '+bytes(t.sent),'Relay addresses':t.relayAddresses,'Hole punches':t.holePunchSuccess+' successful / '+t.holePunches+' started'})
+ details('settings',{'DNS listeners':[n.dns,...(n.lan||[])].join(' · '),'Profile':r.profile+' · '+r.max_memory+' RAM · '+r.max_storage+' disk · '+r.max_peers+' peers','Peer ID':n.id,'Addresses':(n.addresses||[]).join('   ')||'None'})
+ put('v','SeeDNS '+n.version+' · Updated '+new Date().toLocaleTimeString());draw()
+ }catch{put('state','● Connection lost');el('state').className='down';put('caption','Showing the last known status.')}
+ setTimeout(refresh,5000)}
 refresh()
 </script></html>

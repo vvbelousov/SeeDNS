@@ -1,0 +1,164 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/miekg/dns"
+)
+
+// A per-run path prevents stale flush requests from surviving a restart.
+// No admin port, signals to a potentially stale PID or Unix socket required.
+func (r *resolver) control(ctx context.Context) {
+	dir := r.cfg.Data
+	path := filepath.Join(dir, "control")
+	token := rand.Text()
+	tmp := filepath.Join(dir, ".control-"+token)
+	if os.WriteFile(tmp, []byte(token), 0600) != nil || os.Rename(tmp, path) != nil {
+		return
+	}
+	defer os.Remove(path)
+	req := filepath.Join(dir, "flush-"+token)
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if st, e := os.Lstat(req); e == nil && st.Mode().IsRegular() {
+				if r.flush() == nil {
+					_ = os.Remove(req)
+				}
+			}
+		}
+	}
+}
+func requestFlush(dir string) error {
+	token, e := os.ReadFile(filepath.Join(dir, "control"))
+	if e != nil {
+		return e
+	}
+	if len(token) < 20 || !filepath.IsLocal(string(token)) || strings.ContainsAny(string(token), "/\\") {
+		return fmt.Errorf("invalid control file")
+	}
+	req := filepath.Join(dir, "flush-"+string(token))
+	f, e := os.OpenFile(req, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if e != nil {
+		return e
+	}
+	_ = f.Close()
+	defer os.Remove(req)
+	for i := 0; i < 60; i++ {
+		time.Sleep(100 * time.Millisecond)
+		if _, err := os.Lstat(req); os.IsNotExist(err) {
+			fmt.Println("DNS caches cleared. Automatic refresh remains active.")
+			return nil
+		}
+	}
+	return fmt.Errorf("no flush acknowledgement from daemon")
+}
+func cli() error {
+	cmd := strings.Join(os.Args[1:], " ")
+	switch cmd {
+	case "version":
+		fmt.Println("SeeDNS", version)
+		return nil
+	case "status", "doctor", "peers", "cache stats", "cache flush", "network stats":
+	default:
+		return fmt.Errorf("usage: seedns status | peers | doctor | cache stats | cache flush | network stats | version")
+	}
+	c, e := config()
+	if e != nil {
+		return e
+	}
+	tr := &http.Transport{}
+	client := http.Client{Timeout: 6 * time.Second, Transport: tr}
+	if cmd == "cache flush" {
+		return requestFlush(c.Data)
+	}
+	resp, e := client.Get("http://" + c.UI + "/v1/status")
+	if e != nil {
+		return e
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("status: %s", resp.Status)
+	}
+	var v map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
+		return err
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	switch cmd {
+	case "peers":
+		return enc.Encode(v["peers"])
+	case "cache stats":
+		return enc.Encode(v["cache"])
+	case "network stats":
+		return enc.Encode(v["network"])
+	case "doctor":
+		return diagnose(c, v)
+	}
+	if s, ok := v["statistics"].(map[string]any); ok {
+		delete(s, "history")
+	}
+	return enc.Encode(v)
+}
+func diagnose(c Config, v map[string]any) error {
+	nw, ok := v["network"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("missing network status, check daemon version")
+	}
+	fmt.Printf("SeeDNS %v  %v / %v  %v\n", v["version"], v["mode"], v["state"], v["id"])
+	for _, proto := range []string{"udp", "tcp"} {
+		q := question(".", dns.TypeANY, false)
+		a, _, err := (&dns.Client{Net: proto, Timeout: 2 * time.Second}).Exchange(q, c.DNS)
+		if err != nil || a.Rcode != dns.RcodeRefused {
+			return fmt.Errorf("DNS %s listener check failed", proto)
+		}
+		fmt.Println("OK DNS", proto, c.DNS, "(local refusal test)")
+	}
+	fmt.Printf("DHT %v  topic %v  direct %v  relay %v  AutoNAT %v  relay addresses %v\n", v["routing"], v["topicPeers"], nw["direct"], nw["relayed"], nw["reachability"], nw["relayAddresses"])
+	delay := func(key string) string {
+		if x, ok := nw[key].(float64); ok && x >= 0 {
+			return fmt.Sprintf("%.0f ms", x)
+		}
+		return "pending"
+	}
+	last := v["lastSnapshot"]
+	if nw["firstSnapshotMs"] == float64(-1) {
+		last = "none"
+	}
+	fmt.Printf("Snapshots %v attempts / %v failed  last %v  first %s\n", nw["attempts"], nw["failures"], last, delay("firstSnapshotMs"))
+	fmt.Printf("DNSSEC %v/%v  imports %v  first import %s\n", v["verified"], v["catalog"], v["imports"], delay("firstImportMs"))
+	if c.Mode == "public" && v["routing"] == float64(0) {
+		fmt.Println("WARN no DHT routes yet. Check bootstrap DNS and outbound TCP/UDP.")
+	}
+	if nw["firstSnapshotMs"] == float64(-1) {
+		fmt.Println("WARN no verified snapshot exchange yet. Check reachable peers or relay volunteers.")
+	}
+	if nw["reachability"] == "Private" && nw["relayAddresses"] == float64(0) {
+		fmt.Println("WARN no relay reservation visible. Inbound connectivity may be limited.")
+	}
+	if v["imports"] == float64(0) {
+		fmt.Println("INFO no newer peer records accepted since startup. Compare catalogs and clocks.")
+	}
+	endpoints, _ := v["upstreams"].([]any)
+	for _, raw := range endpoints {
+		u, _ := raw.(map[string]any)
+		fmt.Printf("Upstream %v %v %v ms\n", u["address"], u["state"], u["latencyMs"])
+	}
+	if len(endpoints) == 0 {
+		fmt.Println("Public upstreams disabled")
+	}
+	return nil
+}

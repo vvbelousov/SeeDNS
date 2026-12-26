@@ -8,10 +8,15 @@ services:
     security_opt: ["no-new-privileges:true"]
     volumes:
       - state:/data
+      - ${SEEDNS_CONFIG_FILE:-./seedns.example.yaml}:/config.yaml:ro
     environment:
-      SEEDNS_MODE: ${SEEDNS_MODE:-public}
-      SEEDNS_DOH: ${SEEDNS_DOH:-https://cloudflare-dns.com/dns-query}
-      SEEDNS_PEERS: ${SEEDNS_PEERS:-}
-      GOMEMLIMIT: 384MiB
+      SEEDNS_CONFIG: /config.yaml
+      SEEDNS_MODE:
+      SEEDNS_DOH:
+      SEEDNS_UPSTREAMS:
+      SEEDNS_PROFILE:
+      SEEDNS_DNS:
+      SEEDNS_UI:
+      SEEDNS_PEERS:
 volumes:
   state:
