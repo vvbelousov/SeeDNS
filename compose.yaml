@@ -3,6 +3,7 @@ services:
     build: .
     network_mode: host
     restart: unless-stopped
+    mem_limit: ${SEEDNS_CONTAINER_MEMORY:-3g}
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

@@ -68,7 +68,7 @@ func (s *statistics) record(start time.Time, source string, hit bool, code int) 
 		if hit {
 			v.Hits++
 		}
-		if source == "p2p" || source == "trusted" {
+		if source == "p2p" || source == "stale-peer" || source == "trusted" {
 			v.P2P++
 		}
 		if code != 0 && code != 3 {
@@ -158,7 +158,7 @@ func (r *resolver) cacheStatus() map[string]any {
 			}
 		}
 	}
-	return map[string]any{"dynamic": dynamic, "validationPackets": material, "levels": counts, "bogusRejected": r.stats.bogus.Load(), "entries": len(r.private) + len(r.shared) + counts["TRUSTED"] - counts["STALE"] - material, "packetBytes": r.bytes, "dbBytes": r.db.Metrics().DiskSpaceUsage()}
+	return map[string]any{"emergency": map[string]any{"enabled": r.cfg.Emergency.enabled(), "active": r.emergencyReady(), "maxAgeHours": r.cfg.Emergency.Hours, "retained": len(r.archive), "peerExchange": len(r.cfg.Emergency.Peers) > 0}, "clockOK": r.clockOK(), "strategy": r.cfg.Strategy, "dynamic": dynamic, "validationPackets": material, "levels": counts, "bogusRejected": r.stats.bogus.Load(), "entries": len(r.private) + len(r.shared) + counts["TRUSTED"] - counts["STALE"] - material, "packetBytes": r.bytes, "dbBytes": r.db.Metrics().DiskSpaceUsage()}
 }
 func (r *resolver) flush() error {
 	r.mu.Lock()
@@ -175,6 +175,7 @@ func (r *resolver) flush() error {
 	}
 	clear(r.private)
 	clear(r.shared)
+	clear(r.archive)
 	clear(r.hot)
 	clear(r.pending)
 	clear(r.interests)

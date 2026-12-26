@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"net/netip"
 	"strings"
@@ -29,7 +30,7 @@ var anchors = []*dns.DS{
 
 func rrset(wire []byte, name string, typ uint16) ([]dns.RR, []*dns.RRSIG, error) {
 	var m dns.Msg
-	if len(wire) > 16384 || m.Unpack(wire) != nil || !m.Response || m.Truncated || m.Rcode != dns.RcodeSuccess || len(m.Answer) > 48 {
+	if !boundedPacket(wire) || m.Unpack(wire) != nil || !m.Response || m.Truncated || m.Rcode != dns.RcodeSuccess || len(m.Answer) > 48 {
 		return nil, nil, invalid
 	}
 	var records []dns.RR
@@ -53,13 +54,16 @@ func rrset(wire []byte, name string, typ uint16) ([]dns.RR, []*dns.RRSIG, error)
 	return records, sigs, nil
 }
 
-func checkSet(set []dns.RR, sigs []*dns.RRSIG, keys []*dns.DNSKEY, signer string, now time.Time) (*dns.RRSIG, int64, error) {
+func checkSet(set []dns.RR, sigs []*dns.RRSIG, keys []*dns.DNSKEY, signer string, now time.Time, budget *int) (*dns.RRSIG, int64, error) {
+	if len(set) == 0 || set[0] == nil {
+		return nil, 0, invalid
+	}
 	for _, s := range sigs {
-		if !strings.EqualFold(s.SignerName, signer) || !s.ValidityPeriod(now) || int(s.Labels) != dns.CountLabel(set[0].Header().Name) {
+		if s == nil || !strings.EqualFold(s.SignerName, signer) || !s.ValidityPeriod(now) || int(s.Labels) != dns.CountLabel(set[0].Header().Name) {
 			continue
 		}
 		for _, k := range keys {
-			if k.Flags&256 == 0 || k.Flags&128 != 0 || k.Protocol != 3 || k.KeyTag() != s.KeyTag || k.Algorithm != s.Algorithm {
+			if k == nil || k.Flags&256 == 0 || k.Flags&128 != 0 || k.Protocol != 3 || k.KeyTag() != s.KeyTag || k.Algorithm != s.Algorithm {
 				continue
 			}
 			switch k.Algorithm {
@@ -67,6 +71,10 @@ func checkSet(set []dns.RR, sigs []*dns.RRSIG, keys []*dns.DNSKEY, signer string
 			default:
 				continue
 			}
+			if *budget <= 0 {
+				return nil, 0, invalid
+			}
+			*budget--
 			if s.Verify(k, set) != nil {
 				continue
 			}
@@ -82,7 +90,7 @@ func checkSet(set []dns.RR, sigs []*dns.RRSIG, keys []*dns.DNSKEY, signer string
 
 func matches(k *dns.DNSKEY, ds []*dns.DS) bool {
 	for _, d := range ds {
-		if (d.DigestType != 2 && d.DigestType != 4) || k.KeyTag() != d.KeyTag || k.Algorithm != d.Algorithm {
+		if d == nil || (d.DigestType != 2 && d.DigestType != 4) || k.KeyTag() != d.KeyTag || k.Algorithm != d.Algorithm {
 			continue
 		}
 		if got := k.ToDS(d.DigestType); got != nil && strings.EqualFold(got.Digest, d.Digest) {
@@ -107,9 +115,17 @@ func publicIP(a netip.Addr) bool {
 
 func verify(p Proof, roots []*dns.DS, now time.Time) (*dns.Msg, int64, error) {
 	fail := func() (*dns.Msg, int64, error) { return nil, 0, invalid }
-	if !portable[p.Type] || !dns.IsFqdn(p.Name) || len(p.Chain) < 2 || len(p.Chain) > 32 || len(p.Chain)%2 != 0 {
+	if len(p.Name) > 255 || !portable[p.Type] || !dns.IsFqdn(p.Name) || len(p.Chain) < 2 || len(p.Chain) > 32 || len(p.Chain)%2 != 0 {
 		return fail()
 	}
+	size := 0
+	for _, packet := range p.Chain {
+		size += len(packet)
+		if size > maxProof || !boundedPacket(packet) {
+			return fail()
+		}
+	}
+	budget := 64
 	depth := len(p.Chain)/2 - 1
 	ds := roots
 	var parent []*dns.DNSKEY
@@ -129,14 +145,18 @@ func verify(p Proof, roots []*dns.DS, now time.Time) (*dns.Msg, int64, error) {
 			if err != nil {
 				return fail()
 			}
-			_, until, err := checkSet(rr, sigs, parent, zone, now)
+			_, until, err := checkSet(rr, sigs, parent, zone, now, &budget)
 			if err != nil {
 				return fail()
 			}
 			expiry = min(expiry, until)
 			ds = nil
 			for _, r := range rr {
-				ds = append(ds, r.(*dns.DS))
+				d, ok := r.(*dns.DS)
+				if !ok || d == nil {
+					return fail()
+				}
+				ds = append(ds, d)
 			}
 			zone = child
 		}
@@ -147,8 +167,8 @@ func verify(p Proof, roots []*dns.DS, now time.Time) (*dns.Msg, int64, error) {
 		parent = nil
 		var trusted []*dns.DNSKEY
 		for _, r := range rr {
-			k := r.(*dns.DNSKEY)
-			if len(k.PublicKey) > 1400 {
+			k, ok := r.(*dns.DNSKEY)
+			if !ok || k == nil || len(k.PublicKey) > 1400 {
 				return fail()
 			}
 			parent = append(parent, k)
@@ -156,7 +176,7 @@ func verify(p Proof, roots []*dns.DS, now time.Time) (*dns.Msg, int64, error) {
 				trusted = append(trusted, k)
 			}
 		}
-		_, until, err := checkSet(rr, sigs, trusted, zone, now)
+		_, until, err := checkSet(rr, sigs, trusted, zone, now, &budget)
 		if err != nil {
 			return fail()
 		}
@@ -169,7 +189,7 @@ func verify(p Proof, roots []*dns.DS, now time.Time) (*dns.Msg, int64, error) {
 	if err != nil {
 		return fail()
 	}
-	sig, until, err := checkSet(rr, sigs, parent, zone, now)
+	sig, until, err := checkSet(rr, sigs, parent, zone, now, &budget)
 	if err != nil {
 		return fail()
 	}
@@ -238,4 +258,13 @@ func makeProof(ctx context.Context, name string, typ uint16, get getRR) (Proof, 
 		p.Chain[i], p.Chain[j] = p.Chain[j], p.Chain[i]
 	}
 	return p, nil
+}
+
+// Bound the header counts before unpacking even the preliminary delegation.
+func boundedPacket(b []byte) bool {
+	if len(b) < 12 || len(b) > 16384 {
+		return false
+	}
+	count := func(i int) int { return int(binary.BigEndian.Uint16(b[i:])) }
+	return count(4) <= 1 && count(6) <= 48 && count(8)+count(10) <= 64
 }

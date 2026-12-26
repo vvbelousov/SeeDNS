@@ -112,7 +112,7 @@ func TestFailoverRebindingAndForwarding(t *testing.T) {
 	_, r := labNode(t, anchors, "tcp/0")
 	r.pool = []*upstream{{raw: bad.URL}, {raw: good.URL}}
 	ask := func(n string) *dns.Msg { return r.answer(t.Context(), question(n, dns.TypeA, false)) }
-	if ask("a.test.").Rcode != 0 || r.pool[0].status().State != "down" || r.pool[1].status().State != "up" {
+	if ask("a.test.").Rcode != 0 || r.pool[0].status().State != "degraded" || r.pool[1].status().State != "up" {
 		t.Fatal("failover")
 	}
 	if ask("bad.test.").Rcode != dns.RcodeServerFailure || ask("device.local.").Rcode != dns.RcodeRefused {
@@ -311,10 +311,17 @@ func TestAliasOffline(t *testing.T) {
 // Use a subprocess so the synthetic root never affects other TLS tests.
 func TestDoT(t *testing.T) {
 	if addr := os.Getenv("SEEDNS_TEST_TLS_ADDRESS"); addr != "" {
-		raw, err := exchange(t.Context(), addr, question("test.example.", dns.TypeA, false))
-		var m dns.Msg
-		if err != nil || m.Unpack(raw) != nil || len(m.Answer) != 1 {
-			t.Fatal(err)
+		u := &upstream{raw: addr}
+		defer u.closeIdle()
+		for range 2 {
+			raw, err := u.exchange(t.Context(), question("test.example.", dns.TypeA, false), 2*time.Second)
+			var m dns.Msg
+			if err != nil || m.Unpack(raw) != nil || len(m.Answer) != 1 {
+				t.Fatal(err)
+			}
+		}
+		if len(u.idle) != 1 {
+			t.Fatal("idle pool")
 		}
 		return
 	}

@@ -25,6 +25,7 @@ type trustCache struct {
 	sync.Mutex
 	cfg        Config
 	publishers map[peer.ID]bool
+	region     map[peer.ID]int
 	threshold  int
 	allowed    map[string]bool
 	local      map[string]attestation
@@ -33,7 +34,15 @@ type trustCache struct {
 
 func newTrust(c Config) *trustCache {
 	t := &trustCache{cfg: c, publishers: map[peer.ID]bool{}, threshold: c.Trust.Threshold, allowed: map[string]bool{}, local: map[string]attestation{}, votes: map[string]map[peer.ID]attestation{}}
-	for _, s := range c.Trust.Publishers {
+	t.region = map[peer.ID]int{}
+	for i, g := range c.Trust.Regions {
+		for _, s := range g.Publishers {
+			if id, e := peer.Decode(s); e == nil {
+				t.region[id] = i
+			}
+		}
+	}
+	for _, s := range c.Trust.allPublishers() {
 		id, e := peer.Decode(s)
 		if e == nil {
 			t.publishers[id] = true
@@ -49,7 +58,7 @@ func newTrust(c Config) *trustCache {
 func (t *trustCache) observe(id peer.ID, a attestation) bool {
 	k := key(a.Name, a.Type)
 	now := time.Now().Unix()
-	if !t.publishers[id] || (!t.allowed[k] && (!t.cfg.Trust.Dynamic || !t.cfg.contributes(a.Name, a.Type) || t.static(a.Name))) || a.Name != strings.ToLower(a.Name) || len(a.IPs) == 0 || len(a.IPs) > 16 || a.Until <= now || a.Until > now+300 {
+	if len(a.Name) > 255 || !t.publishers[id] || (!t.allowed[k] && (!t.cfg.Trust.Dynamic || !t.cfg.contributes(a.Name, a.Type) || t.static(a.Name))) || a.Name != strings.ToLower(a.Name) || len(a.IPs) == 0 || len(a.IPs) > 16 || a.Until <= now || a.Until > now+300 {
 		return false
 	}
 	for _, s := range a.IPs {
@@ -59,6 +68,11 @@ func (t *trustCache) observe(id peer.ID, a attestation) bool {
 		}
 	}
 	sort.Strings(a.IPs)
+	for i := 1; i < len(a.IPs); i++ {
+		if a.IPs[i] == a.IPs[i-1] {
+			return false
+		}
+	}
 	t.Lock()
 	defer t.Unlock()
 	if t.votes[k] == nil {
@@ -79,46 +93,54 @@ func (t *trustCache) lookup(k string) cacheEntry {
 	if t.threshold < 1 {
 		return cacheEntry{}
 	}
-	groups := map[string][]attestation{}
-	now := time.Now().Unix()
-	for id, a := range t.votes[k] {
-		if a.Until <= now {
-			delete(t.votes[k], id)
-			continue
+	for region := 0; region < max(1, len(t.cfg.Trust.Regions)); region++ {
+		groups := map[string][]attestation{}
+		now := time.Now().Unix()
+		for id, a := range t.votes[k] {
+			if t.region[id] != region {
+				continue
+			}
+			if a.Until <= now {
+				delete(t.votes[k], id)
+				continue
+			}
+			s := strings.Join(a.IPs, ",")
+			groups[s] = append(groups[s], a)
 		}
-		s := strings.Join(a.IPs, ",")
-		groups[s] = append(groups[s], a)
-	}
-	var result cacheEntry
-	for _, group := range groups {
-		if len(group) < t.threshold {
-			continue
-		}
-		if result.until != 0 {
-			return cacheEntry{}
-		} // conflicting quorums
-		a := group[0]
-		until := a.Until
-		for _, v := range group {
-			until = min(until, v.Until)
-		}
-		m := question(a.Name, a.Type, false)
-		m.Response = true
-		for _, s := range a.IPs {
-			ip := netip.MustParseAddr(s).AsSlice()
-			h := dns.RR_Header{Name: a.Name, Rrtype: a.Type, Class: 1, Ttl: uint32(until - now)}
-			if a.Type == dns.TypeA {
-				m.Answer = append(m.Answer, &dns.A{Hdr: h, A: ip})
-			} else {
-				m.Answer = append(m.Answer, &dns.AAAA{Hdr: h, AAAA: ip})
+		var result cacheEntry
+		for _, group := range groups {
+			if len(group) < t.threshold {
+				continue
+			}
+			if result.until != 0 {
+				return cacheEntry{}
+			} // conflicting quorums
+			a := group[0]
+			until := a.Until
+			for _, v := range group {
+				until = min(until, v.Until)
+			}
+			m := question(a.Name, a.Type, false)
+			m.Response = true
+			for _, s := range a.IPs {
+				ip := netip.MustParseAddr(s).AsSlice()
+				h := dns.RR_Header{Name: a.Name, Rrtype: a.Type, Class: 1, Ttl: uint32(until - now)}
+				if a.Type == dns.TypeA {
+					m.Answer = append(m.Answer, &dns.A{Hdr: h, A: ip})
+				} else {
+					m.Answer = append(m.Answer, &dns.AAAA{Hdr: h, AAAA: ip})
+				}
+			}
+			b, e := m.Pack()
+			if e == nil {
+				result = cacheEntry{b, until, false, "trusted"}
 			}
 		}
-		b, e := m.Pack()
-		if e == nil {
-			result = cacheEntry{b, until, false, "trusted"}
+		if result.until > 0 {
+			return result
 		}
 	}
-	return result
+	return cacheEntry{}
 }
 func (t *trustCache) offers() []json.RawMessage { return t.offersFor(allBuckets) }
 func (t *trustCache) offersFor(group byte) []json.RawMessage {

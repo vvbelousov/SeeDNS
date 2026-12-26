@@ -130,7 +130,7 @@ func TestPeerBeforeUpstream(t *testing.T) {
 		t.Fatal("fixture")
 	}
 	url, calls := proofServer(t, p)
-	dst, r := labCatalog(t, root, "tcp/0", nil, url)
+	dst, r := labCatalog(t, root, "tcp/0", nil, url, func(c *Config) { c.Strategy = "peer-first" })
 	if e := dst.h.Connect(t.Context(), info(src)); e != nil {
 		t.Fatal(e)
 	}
@@ -248,7 +248,7 @@ func TestBlockedPeerFallsBack(t *testing.T) {
 	p, root := fixture(t)
 	src, _ := labCatalog(t, root, "tcp/0", nil, "off")
 	url, calls := proofServer(t, p)
-	dst, r := labCatalog(t, root, "tcp/0", nil, url)
+	dst, r := labCatalog(t, root, "tcp/0", nil, url, func(c *Config) { c.Strategy = "peer-first" })
 	release := make(chan struct{})
 	defer close(release)
 	src.h.SetStreamHandler(bucketID, func(s network.Stream) { defer s.Close(); <-release })

@@ -42,6 +42,7 @@ func (m *mesh) connectivityStatus(n map[string]any, addrs []string, recent bool)
 	n["restored"], n["reconnects"] = l.restored.Load(), l.reconnects.Load()
 	n["changes"], n["discoveries"] = l.changes.Load(), l.discoveries.Load()
 	n["bootstrapRetries"], n["announcements"], n["announceErrors"] = l.bootstrap.Load(), l.announcements.Load(), l.announceErrors.Load()
+	n["diversityRejected"] = l.diversityRejected.Load()
 	n["routeSaveErrors"] = l.storeErrors.Load()
 	m.lock.Lock()
 	waiting, proven := 0, 0
@@ -107,12 +108,19 @@ func diagnostics(v map[string]any) map[string]any {
 	}
 	report := pick(v, "version", "mode", "state", "uptime", "routing", "topicPeers", "neighbors", "imports", "verified", "catalog")
 	nw, _ := v["network"].(map[string]any)
-	report["network"] = pick(nw, "stage", "reachability", "natTCP", "natUDP", "relayState", "direct", "relayed", "relayEnabled", "relayReservations", "relayCandidates", "relayOffers", "reservationsAccepted", "reservationErrors", "holePunches", "holePunchSuccess", "attempts", "failures", "lastFailure", "failureAgoSeconds", "backoff", "firstSnapshotMs", "firstImportMs", "pexLearned", "pexExchanges", "proven", "restored", "reconnects", "changes", "discoveries", "bootstrapRetries", "announcements", "announceErrors", "routeSaveErrors")
+	report["network"] = pick(nw, "stage", "reachability", "natTCP", "natUDP", "relayState", "direct", "relayed", "relayEnabled", "relayReservations", "relayCandidates", "relayOffers", "reservationsAccepted", "reservationErrors", "holePunches", "holePunchSuccess", "attempts", "failures", "lastFailure", "failureAgoSeconds", "backoff", "firstSnapshotMs", "firstImportMs", "pexLearned", "pexExchanges", "proven", "restored", "reconnects", "changes", "discoveries", "bootstrapRetries", "announcements", "announceErrors", "diversityRejected", "routeSaveErrors")
 	c, _ := v["cache"].(map[string]any)
+	emergency, _ := c["emergency"].(map[string]any)
+	report["emergency"] = pick(emergency, "enabled", "active", "peerExchange", "retained", "maxAgeHours")
+	report["clockOK"] = c["clockOK"]
+	report["strategy"] = c["strategy"]
 	d, _ := c["dynamic"].(map[string]any)
 	report["dynamic"] = pick(d, "mode", "active", "hits", "lookups", "promotions")
 	stats, _ := v["statistics"].(map[string]any)
 	report["resolver"] = pick(stats, "p2p", "bogus", "rejected")
+	sources, _ := stats["sources"].(map[string]uint64)
+	report["staleLocal"] = sources["stale"]
+	report["stalePeer"] = sources["stale-peer"]
 	ups, _ := v["upstreams"].([]endpointInfo)
 	healthy := 0
 	for _, u := range ups {

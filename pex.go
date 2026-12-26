@@ -83,6 +83,10 @@ func (m *mesh) introductions(remote peer.ID) [][]byte {
 	defer m.lock.Unlock()
 	for id, s := range m.links.routes {
 		if id != remote && len(s.Ticket) > 0 && time.Since(s.Success) < 10*time.Minute {
+			if _, ok := decodeTicket(s.Ticket, m.config.lab); !ok {
+				s.Ticket = nil
+				continue
+			}
 			out = append(out, s.Ticket)
 			if len(out) == 7 {
 				break

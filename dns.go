@@ -26,6 +26,11 @@ type cacheEntry struct {
 	source string
 }
 type resolver struct {
+	started     time.Time
+	clockBad    atomic.Bool
+	staleLookup func(context.Context, string, uint16) cacheEntry
+	archive     map[string]int64
+	validation  chan struct{}
 	importCount atomic.Uint64
 	interests   map[string]interest
 	pending     map[string]candidate
@@ -54,10 +59,11 @@ func metric(name string) prometheus.Counter {
 }
 func newResolver(db *pebble.DB, c Config, roots []*dns.DS) *resolver {
 	_ = c.sharingDefaults()
+	_ = c.policyDefaults()
 	if c.Resources.ram == 0 {
 		_ = c.Resources.defaults()
 	}
-	r := &resolver{interests: map[string]interest{}, pending: map[string]candidate{}, db: db, roots: roots, cfg: c, stats: newStatistics(db), hot: map[string]uint64{}, trust: newTrust(c), allowed: map[string]bool{}, private: map[string]cacheEntry{}, shared: map[string]cacheEntry{}, requests: metric("requests"), hits: metric("cache_hits"), imports: metric("peer_imports"), invalid: metric("rejected_proofs"), slots: make(chan struct{}, 32)}
+	r := &resolver{started: time.Now(), archive: map[string]int64{}, validation: make(chan struct{}, 4), interests: map[string]interest{}, pending: map[string]candidate{}, db: db, roots: roots, cfg: c, stats: newStatistics(db), hot: map[string]uint64{}, trust: newTrust(c), allowed: map[string]bool{}, private: map[string]cacheEntry{}, shared: map[string]cacheEntry{}, requests: metric("requests"), hits: metric("cache_hits"), imports: metric("peer_imports"), invalid: metric("rejected_proofs"), slots: make(chan struct{}, 32)}
 	for _, raw := range c.endpoints() {
 		u, _ := url.Parse(raw)
 		r.pool = append(r.pool, &upstream{raw: raw, info: endpointInfo{Address: u.Scheme + "://" + u.Host, State: "unknown"}})
@@ -66,23 +72,19 @@ func newResolver(db *pebble.DB, c Config, roots []*dns.DS) *resolver {
 		for _, typ := range c.types() {
 			k := key(name, typ)
 			r.allowed[k] = true
-			if b, closer, e := db.Get([]byte(k)); e == nil {
-				var p Proof
-				err := json.Unmarshal(b, &p)
-				closer.Close()
-				if err == nil {
-					r.accept(p, false, false)
-				}
+			if p, ok := r.stored(k); ok && !r.retain(k, p, time.Now().Unix()) {
+				r.accept(p, false, false)
 			}
 		}
 	}
 	r.restoreDynamic()
+
 	return r
 }
 func key(name string, t uint16) string { return fmt.Sprintf("proof/%s/%d", strings.ToLower(name), t) }
 func (r *resolver) accept(p Proof, persist, remote bool) bool {
 	k := key(p.Name, p.Type)
-	if p.Name != strings.ToLower(p.Name) || (!r.allowed[k] && !r.cfg.dynamicName(p.Name, p.Type)) || p.Until <= time.Now().Unix() {
+	if !r.clockOK() || p.Name != strings.ToLower(p.Name) || (!r.allowed[k] && !r.cfg.dynamicName(p.Name, p.Type)) || p.Until <= time.Now().Unix() {
 		return false
 	}
 	r.mu.RLock()
@@ -97,8 +99,11 @@ func (r *resolver) accept(p Proof, persist, remote bool) bool {
 		r.stats.bogus.Add(1)
 		return false
 	}
-	if !r.allowed[k] && p.Type == dns.TypeCNAME && !r.cfg.publicName(strings.ToLower(m.Answer[0].(*dns.CNAME).Target)) {
-		return false
+	if p.Type == dns.TypeCNAME {
+		target, ok := aliasTarget(m)
+		if !ok || !r.cfg.publicName(target) {
+			return false
+		}
 	}
 	p.Until = until
 	b, err := m.Pack()
@@ -171,6 +176,7 @@ func (r *resolver) accept(p Proof, persist, remote bool) bool {
 		source = "disk"
 	}
 	r.bytes += int64(len(b) - len(r.shared[k].packet))
+	delete(r.archive, k)
 	r.shared[k] = cacheEntry{b, until, true, source}
 	if remote {
 		r.imports.Inc()
@@ -182,7 +188,7 @@ func (r *resolver) accept(p Proof, persist, remote bool) bool {
 var httpClient = &http.Client{Timeout: 6 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
 func (r *resolver) warm(ctx context.Context) bool {
-	if len(r.pool) == 0 {
+	if len(r.pool) == 0 || !r.clockOK() {
 		return false
 	}
 	changed := false
@@ -243,13 +249,8 @@ func (r *resolver) priorities() []string {
 }
 
 // Keep ordinary answers local. A separate opt-in batch promotes eligible popular sets.
-func (r *resolver) resolve(ctx context.Context, n string, t uint16, do bool) (cacheEntry, error) {
+func (r *resolver) fetch(ctx context.Context, n string, t uint16, do bool) (cacheEntry, error) {
 	local := r.cfg.local(n) != ""
-	if !local && r.lookup != nil && r.cfg.dynamicName(n, t) {
-		if e := r.lookup(ctx, n, t); e.until > time.Now().Unix() {
-			return e, nil
-		}
-	}
 	raw, err := r.query(ctx, n, t, do || (!local && portable[t]))
 	if err != nil {
 		return cacheEntry{}, err
@@ -278,10 +279,17 @@ func (r *resolver) resolve(ctx context.Context, n string, t uint16, do bool) (ca
 					r.stage(key(n, t), candidate{vote: &a, until: a.Until})
 				}
 			}
-			if e == nil && verified.shared {
+			if e != nil {
+				return cacheEntry{}, invalid
+			}
+			if verified.shared {
+				r.discardExpired(n, t)
 				return verified, nil
 			}
 		}
+	}
+	if !local {
+		r.discardExpired(n, t)
 	}
 	if m.Rcode == 0 && len(m.Answer) > 0 {
 		ttl := uint32(300)
@@ -289,6 +297,18 @@ func (r *resolver) resolve(ctx context.Context, n string, t uint16, do bool) (ca
 			ttl = min(ttl, rr.Header().Ttl)
 		}
 		entry.until = time.Now().Unix() + int64(ttl)
+	}
+	if len(m.Answer) == 0 && (m.Rcode == dns.RcodeNameError || m.Rcode == dns.RcodeSuccess) {
+		for _, rr := range m.Ns {
+			if soa, ok := rr.(*dns.SOA); ok && soa.Hdr.Class == dns.ClassINET && dns.IsSubDomain(soa.Hdr.Name, n) {
+				ttl := min(soa.Hdr.Ttl, soa.Minttl, uint32(300))
+				for _, other := range m.Ns {
+					ttl = min(ttl, other.Header().Ttl)
+				}
+				entry.until = time.Now().Unix() + int64(ttl)
+				break
+			}
+		}
 	}
 	return entry, nil
 }
@@ -329,6 +349,9 @@ func (r *resolver) answer(ctx context.Context, q *dns.Msg) (out *dns.Msg) {
 		r.stats.reject()
 		return fail(dns.RcodeRefused)
 	}
+	if !r.clockOK() && r.cfg.local(name) == "" {
+		return fail(dns.RcodeServerFailure)
+	}
 	do := q.IsEdns0() != nil && q.IsEdns0().Do()
 	k := key(name, typ)
 	priv := fmt.Sprintf("%s/%t", k, do)
@@ -367,21 +390,17 @@ func (r *resolver) answer(ctx context.Context, q *dns.Msg) (out *dns.Msg) {
 			return r.resolve(ctx, name, typ, do)
 		})
 		if err != nil {
-			if err == invalid || r.cfg.local(name) != "" {
-				return fail(dns.RcodeServerFailure)
-			}
-			entry = r.trust.lookup(k)
-			if entry.until <= time.Now().Unix() {
-				return fail(dns.RcodeServerFailure)
-			}
-			source = "trusted"
-		} else {
-			entry = v.(cacheEntry)
-			source = entry.source
-			if entry.source != "p2p" && entry.source != "trusted" {
-				r.putPrivate(priv, entry)
-			}
+			return fail(dns.RcodeServerFailure)
 		}
+		entry = v.(cacheEntry)
+		source = entry.source
+		if source == "upstream" || source == "local" {
+			r.putPrivate(priv, entry)
+		}
+	}
+	stale := source == "stale" || source == "stale-peer"
+	if stale && !r.emergencyReady() || !r.clockOK() && r.cfg.local(name) == "" {
+		return fail(dns.RcodeServerFailure)
 	}
 	var m dns.Msg
 	if m.Unpack(entry.packet) != nil {
@@ -412,19 +431,27 @@ func (r *resolver) answer(ctx context.Context, q *dns.Msg) (out *dns.Msg) {
 	}
 	if entry.until > 0 {
 		remaining := entry.until - time.Now().Unix()
-		if remaining < 0 || remaining == 0 && (cached || entry.shared || source == "trusted") {
+		if remaining < 0 || remaining == 0 && (cached || stale || entry.shared || source == "trusted") {
 			return fail(dns.RcodeServerFailure)
 		}
 		for _, rr := range m.Answer {
 			rr.Header().Ttl = min(rr.Header().Ttl, uint32(remaining))
 		}
 	}
-	if cached {
+	if entry.until > 0 && len(m.Answer) == 0 {
+		remaining := max(0, entry.until-time.Now().Unix())
+		for _, rr := range m.Ns {
+			rr.Header().Ttl = min(rr.Header().Ttl, uint32(remaining))
+		}
+	} else if cached {
 		m.Ns = nil
 	}
 	m.Extra = nil
 	if q.IsEdns0() != nil {
 		m.SetEdns0(1232, do)
+		if stale {
+			m.IsEdns0().Option = append(m.IsEdns0().Option, &dns.EDNS0_EDE{InfoCode: 3})
+		}
 	}
 	return &m
 }

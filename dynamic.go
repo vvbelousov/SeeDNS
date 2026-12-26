@@ -108,7 +108,7 @@ func (r *resolver) restoreDynamic() {
 	defer it.Close()
 	for valid := it.First(); valid; valid = it.Next() {
 		var p Proof
-		if len(it.Value()) > maxProof || json.Unmarshal(it.Value(), &p) != nil || string(it.Key()) != "dynamic/"+key(p.Name, p.Type) || r.allowed[key(p.Name, p.Type)] || !r.accept(p, false, false) {
+		if len(it.Value()) > maxProof || json.Unmarshal(it.Value(), &p) != nil || string(it.Key()) != "dynamic/"+key(p.Name, p.Type) || r.allowed[key(p.Name, p.Type)] || !r.retain(key(p.Name, p.Type), p, time.Now().Unix()) && !r.accept(p, false, false) {
 			_ = r.db.Delete(it.Key(), nil)
 		}
 	}
@@ -158,17 +158,14 @@ func (r *resolver) stage(k string, v candidate) {
 	}
 }
 func (r *resolver) maintain(ctx context.Context) bool {
+	if !r.clockOK() {
+		return false
+	}
 	now := time.Now().Unix()
 	r.mu.Lock()
 	var promote []candidate
 	var refresh []string
-	for k, e := range r.shared {
-		if !r.allowed[k] && e.until <= now {
-			delete(r.shared, k)
-			r.bytes -= int64(len(e.packet))
-			_ = r.db.Delete(r.storageKey(k), nil)
-		}
-	}
+	r.expire(now)
 	for k, x := range r.interests {
 		if x.expires <= now {
 			delete(r.interests, k)

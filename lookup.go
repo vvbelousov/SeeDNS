@@ -41,7 +41,7 @@ func (m *mesh) startExchange(ctx context.Context) {
 	m.routes.searches = rate.NewLimiter(0.5, 2)
 	m.h.SetStreamHandler(bucketID, m.handle)
 	m.resolver.lookup = m.lookup
-	m.run(func() { m.maintenance(ctx) })
+
 	if m.config.Mode == "public" {
 		m.run(func() { m.provide(ctx) })
 	}
@@ -121,7 +121,7 @@ func (m *mesh) lookup(parent context.Context, n string, t uint16) cacheEntry {
 	}
 	k := key(n, t)
 	b := bucket(k)
-	offline := len(r.pool) == 0
+	offline := r.offline()
 	if offline {
 		if e := r.trust.lookup(k); e.until > time.Now().Unix() {
 			return e
@@ -196,7 +196,7 @@ func (m *mesh) findBucket(parent context.Context, b byte, k, n string, t uint16,
 		}
 	}
 	seen := map[peer.ID]bool{}
-	limit := max(5, m.config.Trust.Threshold)
+	limit := max(5, len(m.resolver.trust.publishers))
 	done := make(chan struct{}, limit)
 	running := 0
 	launch := func(p peer.AddrInfo) {
@@ -246,7 +246,7 @@ func (m *mesh) findBucket(parent context.Context, b byte, k, n string, t uint16,
 		case <-done:
 			running--
 			now := time.Now().Unix()
-			if m.resolver.fromMesh(n, t).until > now || offline && m.resolver.trust.lookup(k).until > now {
+			if m.resolver.fromMesh(n, t).until > now || offline && len(m.config.Trust.Regions) == 0 && m.resolver.trust.lookup(k).until > now {
 				return
 			}
 		}

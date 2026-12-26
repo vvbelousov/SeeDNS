@@ -47,6 +47,9 @@ func (r *resolver) material(ctx context.Context, n string, t uint16) ([]byte, er
 // Follow only complete, exact, individually signed links. Never query a
 // CNAME target obtained from a peer, including during offline assembly.
 func (r *resolver) verifiedAnswer(ctx context.Context, n string, t uint16, m *dns.Msg) (cacheEntry, error) {
+	if m == nil || len(m.Answer) > 128 {
+		return cacheEntry{}, invalid
+	}
 	original := key(n, t)
 	var proofs []Proof
 	out := question(n, t, false)
@@ -80,7 +83,15 @@ func (r *resolver) verifiedAnswer(ctx context.Context, n string, t uint16, m *dn
 			return cacheEntry{}, invalid
 		}
 		_, sigs, e := rrset(b, n, typ)
-		if e != nil || int(sigs[0].Labels) != dns.CountLabel(n) {
+		if e != nil {
+			for _, rr := range part.Answer {
+				if _, signed := rr.(*dns.RRSIG); signed {
+					return cacheEntry{}, invalid
+				}
+			}
+			return cacheEntry{}, nil
+		}
+		if int(sigs[0].Labels) != dns.CountLabel(n) {
 			return cacheEntry{}, nil
 		}
 		get := func(ctx context.Context, name string, kind uint16) ([]byte, error) {
@@ -111,7 +122,11 @@ func (r *resolver) verifiedAnswer(ctx context.Context, n string, t uint16, m *dn
 		if len(answer.Answer) != 2 {
 			return cacheEntry{}, invalid
 		}
-		n = strings.ToLower(answer.Answer[0].(*dns.CNAME).Target)
+		target, ok := aliasTarget(answer)
+		if !ok {
+			return cacheEntry{}, invalid
+		}
+		n = target
 	}
 	return cacheEntry{}, invalid
 }
@@ -128,7 +143,12 @@ func (r *resolver) alias(n string, t uint16, now int64) cacheEntry {
 	out.Response = true
 	until := now + 3600
 	source := "disk"
+	seen := map[string]bool{}
 	for i := 0; i < 9; i++ {
+		if seen[n] {
+			return cacheEntry{}
+		}
+		seen[n] = true
 		entry := r.shared[key(n, t)]
 		alias := entry.until <= now
 		if alias {
@@ -150,7 +170,22 @@ func (r *resolver) alias(n string, t uint16, now int64) cacheEntry {
 			}
 			return cacheEntry{b, until, true, source}
 		}
-		n = strings.ToLower(m.Answer[0].(*dns.CNAME).Target)
+		target, ok := aliasTarget(&m)
+		if !ok {
+			return cacheEntry{}
+		}
+		n = target
 	}
 	return cacheEntry{}
+}
+
+func aliasTarget(m *dns.Msg) (string, bool) {
+	if m == nil || len(m.Answer) == 0 {
+		return "", false
+	}
+	rr, ok := m.Answer[0].(*dns.CNAME)
+	if !ok || rr == nil || rr.Target == "" {
+		return "", false
+	}
+	return strings.ToLower(rr.Target), true
 }

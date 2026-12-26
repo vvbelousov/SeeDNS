@@ -152,6 +152,12 @@ func diagnose(c Config, v map[string]any) error {
 	fmt.Printf("Snapshots %v attempts / %v failed  last %v  first %s\n", nw["attempts"], nw["failures"], last, delay("firstSnapshotMs"))
 	fmt.Printf("DNSSEC %v/%v  imports %v  first import %s\n", v["verified"], v["catalog"], v["imports"], delay("firstImportMs"))
 	if cache, ok := v["cache"].(map[string]any); ok {
+		if em, ok := cache["emergency"].(map[string]any); ok {
+			fmt.Printf("Strategy %v  emergency active %v  retained %v  window %vh  pinned exchange %v\n", cache["strategy"], em["active"], em["retained"], em["maxAgeHours"], em["peerExchange"])
+			if cache["clockOK"] == false {
+				fmt.Println("WARN clock jump detected. Check system time and restart SeeDNS.")
+			}
+		}
 		if d, ok := cache["dynamic"].(map[string]any); ok {
 			fmt.Printf("Dynamic %v  fresh %v/%v  promoted %v  refreshed %v\n", d["mode"], d["active"], d["limit"], d["promotions"], d["refreshes"])
 			fmt.Printf("Group lookups %v  hits %v  DHT searches %v  announcements %v\n", d["lookups"], d["hits"], d["dhtSearches"], d["advertisements"])

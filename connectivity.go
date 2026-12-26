@@ -31,6 +31,7 @@ type savedRoute struct {
 }
 
 type connectivity struct {
+	diversityRejected atomic.Uint64
 	// Guarded by mesh.lock. Public routes and configured peers have separate budgets.
 	routes                                map[peer.ID]*routeState
 	lastFailure                           string
@@ -209,6 +210,10 @@ func (m *mesh) learn(p peer.AddrInfo, source string) bool {
 	m.lock.Lock()
 	defer m.lock.Unlock()
 	old, exists := m.known[p.ID]
+	if !m.config.lab && !diverse(m.known, p) {
+		m.links.diversityRejected.Add(1)
+		return false
+	}
 	if !exists && len(m.known) >= m.config.Resources.Peers {
 		var victim peer.ID
 		for id := range m.known {

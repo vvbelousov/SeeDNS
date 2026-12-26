@@ -75,7 +75,21 @@ func (r *Resources) defaults() error {
 	return nil
 }
 
+type Region struct {
+	Name       string   `yaml:"name"`
+	Publishers []string `yaml:"publishers"`
+}
+
+func (t Trust) allPublishers() []string {
+	ids := append([]string(nil), t.Publishers...)
+	for _, g := range t.Regions {
+		ids = append(ids, g.Publishers...)
+	}
+	return ids
+}
+
 type Trust struct {
+	Regions         []Region `yaml:"regions"`
 	Dynamic         bool     `yaml:"dynamic"`
 	PublishUnsigned bool     `yaml:"publish_unsigned"`
 	Publishers      []string `yaml:"publishers"`
@@ -142,6 +156,12 @@ func special(n string) bool {
 	return false
 }
 func (c *Config) validate() error {
+	if err := c.policyDefaults(); err != nil {
+		return err
+	}
+	if err := c.bootstrapCheck(); err != nil {
+		return err
+	}
 	if err := c.Resources.defaults(); err != nil {
 		return err
 	}
@@ -220,7 +240,14 @@ func (c *Config) validate() error {
 		return fmt.Errorf("catalog exceeds profile budget")
 	}
 	ids := map[peer.ID]bool{}
-	for _, s := range c.Trust.Publishers {
+	regions := map[string]bool{}
+	for _, g := range c.Trust.Regions {
+		if !c.Trust.Dynamic || len(c.Trust.Publishers) > 0 || strings.TrimSpace(g.Name) == "" || regions[g.Name] || len(g.Publishers) < c.Trust.Threshold {
+			return fmt.Errorf("trust.regions requires dynamic mode, distinct names and a quorum per region, without top-level publishers")
+		}
+		regions[g.Name] = true
+	}
+	for _, s := range c.Trust.allPublishers() {
 		id, e := peer.Decode(s)
 		if e != nil || ids[id] {
 			return fmt.Errorf("invalid or duplicate publisher")

@@ -56,6 +56,9 @@ func (m *mesh) inventoryFor(group byte) bloom {
 func (r *resolver) snapshot(filter *bloom) []json.RawMessage { return r.section(filter, allBuckets) }
 func (r *resolver) section(filter *bloom, group byte) []json.RawMessage {
 	data := make([]json.RawMessage, 0)
+	if !r.clockOK() {
+		return data
+	}
 	size := 2
 	add := func(raw []byte) bool {
 		if len(data) >= 32 || size+len(raw)+1 > maxSnapshot {
@@ -140,7 +143,12 @@ func (m *mesh) handle(s network.Stream) {
 	request := make([]byte, 32)
 	var filter *bloom
 	group := allBuckets
-	if s.Protocol() == bucketID {
+	if s.Protocol() == staleID {
+		if !m.config.Emergency.pinned(s.Conn().RemotePeer()) {
+			return
+		}
+		request = make([]byte, 33)
+	} else if s.Protocol() == bucketID {
 		request = make([]byte, 33+bloomBytes)
 		filter = (*bloom)(request[33:])
 	} else if s.Protocol() == deltaID {
@@ -150,13 +158,19 @@ func (m *mesh) handle(s network.Stream) {
 	if _, err := io.ReadFull(s, request); err != nil {
 		return
 	}
-	if s.Protocol() == bucketID {
+	if s.Protocol() == bucketID || s.Protocol() == staleID {
 		group = request[32]
 		if group >= bucketCount {
 			return
 		}
 	}
-	packet, err := json.Marshal(m.resolver.section(filter, group))
+	var entries []json.RawMessage
+	if s.Protocol() == staleID {
+		entries = m.resolver.staleSection(group)
+	} else {
+		entries = m.resolver.section(filter, group)
+	}
+	packet, err := json.Marshal(entries)
 	if err != nil {
 		return
 	}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -41,6 +42,7 @@ const (
 )
 
 type gate struct {
+	pinned  []peer.AddrInfo
 	private bool
 	allow   map[peer.ID]bool
 	lab     bool
@@ -54,7 +56,7 @@ func (g gate) InterceptAddrDial(id peer.ID, a ma.Multiaddr) bool {
 	if g.lab {
 		return true
 	}
-	return manet.IsPublicAddr(a)
+	return manet.IsPublicAddr(a) || g.pinnedAddr(id, a)
 }
 func (g gate) InterceptAccept(network.ConnMultiaddrs) bool { return true }
 func (g gate) InterceptSecured(_ network.Direction, id peer.ID, _ network.ConnMultiaddrs) bool {
@@ -140,7 +142,11 @@ func startMesh(parent context.Context, c Config, r *resolver) (*mesh, error) {
 	if err != nil {
 		return nil, err
 	}
-	g := gate{c.Mode == "private", map[peer.ID]bool{}, c.lab}
+	seeds, err := c.bootstrapPeers()
+	if err != nil {
+		return nil, err
+	}
+	g := gate{private: c.Mode == "private", allow: map[peer.ID]bool{}, lab: c.lab, pinned: seeds}
 	for _, addr := range c.Peers {
 		p, e := peer.AddrInfoFromString(addr)
 		if e != nil {
@@ -148,6 +154,7 @@ func startMesh(parent context.Context, c Config, r *resolver) (*mesh, error) {
 		}
 		g.allow[p.ID] = true
 		m.static = append(m.static, *p)
+		g.pinned = append(g.pinned, *p)
 	}
 	m.initConnectivity()
 	m.rediscover = make(chan struct{}, 1)
@@ -158,7 +165,11 @@ func startMesh(parent context.Context, c Config, r *resolver) (*mesh, error) {
 			opts = append(opts, libp2p.EnableRelayService(), libp2p.EnableNATService(), libp2p.AutoNATServiceRateLimit(30, 3, time.Minute))
 		}
 	}
-	m.h, err = libp2p.New(opts...)
+	extra, err := c.wssOptions()
+	if err != nil {
+		return nil, err
+	}
+	m.h, err = libp2p.New(append(opts, extra...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -166,7 +177,7 @@ func startMesh(parent context.Context, c Config, r *resolver) (*mesh, error) {
 	if g.private || g.lab {
 		dopt = []dht.Option{dht.Mode(dht.ModeServer), dht.ProtocolPrefix("/seedns/private"), dht.BootstrapPeers(m.static...)}
 	} else {
-		dopt = []dht.Option{dht.Mode(dht.ModeClient), dht.BootstrapPeers(dht.GetDefaultBootstrapPeerAddrInfos()...)}
+		dopt = []dht.Option{dht.Mode(dht.ModeClient), dht.BootstrapPeers(seeds...), dht.RoutingTablePeerDiversityFilter(dht.NewRTPeerDiversityFilter(m.h, 2, 8))}
 	}
 	m.router, err = dht.New(m.h, dopt...)
 	if err != nil {
@@ -193,7 +204,12 @@ func startMesh(parent context.Context, c Config, r *resolver) (*mesh, error) {
 	m.h.SetStreamHandler(deltaID, m.handle)
 	if r.cfg.Sharing != "off" {
 		m.startExchange(ctx)
+		if len(c.Emergency.Peers) > 0 && c.Emergency.enabled() {
+			m.h.SetStreamHandler(staleID, m.handle)
+			r.staleLookup = m.remoteStale
+		}
 	}
+	m.run(func() { m.maintenance(ctx) })
 	m.run(func() { m.monitor(ctx) })
 	if !g.lab {
 		m.run(func() { r.probe(ctx) })
@@ -281,6 +297,9 @@ func (m *mesh) close() {
 		_ = m.h.Close()
 	}
 	m.wg.Wait()
+	for _, u := range m.resolver.pool {
+		u.closeIdle()
+	}
 	if m.h != nil && m.router != nil {
 		m.saveRoutes()
 	}
@@ -358,7 +377,10 @@ func (m *mesh) refresh(ctx context.Context) {
 func (m *mesh) pull(parent context.Context, p peer.AddrInfo) error {
 	return m.request(parent, p, allBuckets)
 }
-func (m *mesh) request(parent context.Context, p peer.AddrInfo, group byte) (result error) {
+func (m *mesh) request(parent context.Context, p peer.AddrInfo, group byte) error {
+	return m.transfer(parent, p, group, nil)
+}
+func (m *mesh) transfer(parent context.Context, p peer.AddrInfo, group byte, stale *staleQuery) (result error) {
 	start := time.Now()
 	m.attempts.Add(1)
 	stage := "dial"
@@ -380,6 +402,9 @@ func (m *mesh) request(parent context.Context, p peer.AddrInfo, group byte) (res
 	if group != allBuckets {
 		protocols = []protocol.ID{bucketID}
 	}
+	if stale != nil {
+		protocols = []protocol.ID{staleID}
+	}
 	s, err := m.h.NewStream(ctx, p.ID, protocols...)
 	if err != nil {
 		return err
@@ -391,7 +416,7 @@ func (m *mesh) request(parent context.Context, p peer.AddrInfo, group byte) (res
 	if _, err = rand.Read(nonce); err != nil {
 		return err
 	}
-	if s.Protocol() == bucketID {
+	if s.Protocol() == bucketID || s.Protocol() == staleID {
 		nonce = append(nonce, group)
 	}
 	if s.Protocol() == deltaID || s.Protocol() == bucketID {
@@ -417,8 +442,14 @@ func (m *mesh) request(parent context.Context, p peer.AddrInfo, group byte) (res
 	if err != nil || !valid {
 		return invalid
 	}
-	var entries []json.RawMessage
-	if json.Unmarshal(raw[64:], &entries) != nil || len(entries) > 32 {
+	select {
+	case m.resolver.validation <- struct{}{}:
+		defer func() { <-m.resolver.validation }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	entries, ok := decodeEntries(raw[64:])
+	if !ok || !m.resolver.clockOK() {
 		return invalid
 	}
 	accepted := 0
@@ -429,6 +460,16 @@ func (m *mesh) request(parent context.Context, p peer.AddrInfo, group byte) (res
 		}
 		var item Proof
 		if len(b) > maxProof || json.Unmarshal(b, &item) != nil {
+			continue
+		}
+		if len(item.Name) > 255 {
+			continue
+		}
+		if stale != nil {
+			if item.Name == stale.name && item.Type == stale.typ {
+				stale.answer = m.resolver.revalidate(item, time.Now(), "stale-peer")
+				break
+			}
 			continue
 		}
 		k := key(item.Name, item.Type)
@@ -459,4 +500,28 @@ func (m *mesh) addresses() []string {
 		result = append(result, fmt.Sprintf("%s/p2p/%s", a, m.h.ID()))
 	}
 	return result
+}
+
+func decodeEntries(raw []byte) ([]json.RawMessage, bool) {
+	if len(raw) > maxSnapshot {
+		return nil, false
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := d.Token()
+	if err != nil || tok != json.Delim('[') {
+		return nil, false
+	}
+	var out []json.RawMessage
+	for d.More() {
+		if len(out) == 32 {
+			return nil, false
+		}
+		var item json.RawMessage
+		if d.Decode(&item) != nil || len(item) > maxProof {
+			return nil, false
+		}
+		out = append(out, item)
+	}
+	tok, err = d.Token()
+	return out, err == nil && tok == json.Delim(']') && len(bytes.TrimSpace(raw[d.InputOffset():])) == 0
 }

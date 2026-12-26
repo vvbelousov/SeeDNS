@@ -6,7 +6,7 @@
 
 SeeDNS is an early Go implementation of a cooperative DNS cache. One executable, one container. It uses standard domain names. Start without an account, a list of trusted certificates or a hosted SeeDNS coordinator.
 
-**0.4.0 preview** learns new DNSSEC records from the mesh and can publish popular names with explicit opt-in. The default catalog requests ten A/AAAA sets from five zones. Local DNS can look up arbitrary names through encrypted upstreams. Coverage varies with signatures, TTLs and available peers. This is experimental software.
+**0.5.0 preview** learns new DNSSEC records from the mesh and can publish popular names with explicit opt-in. The default catalog requests ten A/AAAA sets from five zones. Local DNS can look up arbitrary names through encrypted upstreams. Coverage varies with signatures, TTLs and available peers. This is experimental software.
 
 ## Run on Linux
 
@@ -36,11 +36,24 @@ Use one method at a time. Host networking keeps the local DNS and dashboard on l
 | 0.0.0.0:53054 UDP/TCP | QUIC v1 and TCP libp2p, no DNS recursion |
 | 127.0.0.1:53057 | [Dashboard](http://127.0.0.1:53057/), /healthz, /v1/status, /metrics |
 
+## Upgrading from 0.4 to 0.5
+
+Keep your configuration and data volume. No reset or provider registration is required. Fresh exchange works with 0.4. Both endpoints need 0.5 for emergency exchange. The [example configuration](seedns.example.yaml) includes optional settings. Existing YAML gets the following new defaults.
+
+- `strategy: adaptive` checks local cache, then starts encrypted DNS immediately while a provider is available. With all providers down, try peers first. Use `peer-first` for the previous ordering or `upstream-first` to attempt any eligible upstream retry before mesh. Local forwards remain isolated. A suspect reply allows only a fresh independently verified mesh fallback. Empty NXDOMAIN and NODATA with an enclosing SOA are cached privately per question and DO flag for the minimum of SOA TTL, MINIMUM, authority TTLs and 300 seconds. No DNSSEC denial validation.
+- Three consecutive transport failures suspend an endpoint for 20 seconds. Root NS checks run in parallel every 30 seconds. A domain-specific SERVFAIL or REFUSED does not open the breaker. DoT reuses up to two idle connections per provider.
+- `emergency.enabled` defaults to true. When public providers are disabled, or all have been down for at least 30 seconds, the node may use a previously public direct A/AAAA proof after exhausting fresh sources. This works even when isolated. `emergency.max_age_hours` defaults to 24 and permits 1–72. All signatures must still validate. No stale CNAME, private answers, negative data or unsigned votes. AD stays clear, TTL is at most 30 seconds and EDNS clients see EDE 3. Use `dig @127.0.0.1 -p 53053 ietf.org A +dnssec` without +short to see it. TTL expiry can hide a change of destination. Set enabled to false for fresh-only service.
+- `emergency.peers` is empty by default. To exchange expired public sets, configure each end with the other’s Peer ID and enable dynamic sharing. Ensure reachability separately. A signed request-response exchange discloses a group, timing and identities. The publisher can misstate the previous deadline. The recipient checks DNSSEC locally and never republishes or stores the emergency response. Dashboard and diagnostics show emergency state and separate local and peer counts.
+- With `trust.dynamic` use ordered `trust.regions` instead of `trust.publishers` for GeoDNS. Each region needs its own disjoint publisher IDs and exact quorum of at least two. The first qualifying region wins. Contradictions within that region block fallback. Never mix regions or reduce the threshold during an outage. Two publishers in different regions may legitimately disagree.
+- Set `bootstrap.use_defaults: false` and set `bootstrap.custom` to reachable public Kademlia server multiaddresses. For a known SeeDNS node use `peers`. A regular public SeeDNS DHT client cannot replace a DHT server. Only exact manually configured private IP and Peer ID pairs bypass the public dial filter. Discovery remains public. For isolation use private mode, a separate volume and disable upstreams.
+- WSS dialing through `peers` uses system TLS trust. To host, add a separate `/tls/ws` listener, mount certificate and key read-only and set `wss` as in the example. Restart after rotation. Explicit WSS routes can coexist with QUIC and TCP. PEX does not advertise WSS. There is no guarantee of connectivity through filtering or NAT.
+- Public learned routes have per-prefix and relay quotas. A wall clock jump over one minute pauses public DNS until restart. Check time synchronization first. This cannot detect a bad initial clock. Compose uses a 3 GiB ceiling to accommodate all profiles. Set `SEEDNS_CONTAINER_MEMORY=512m` for a tighter home deployment, leaving headroom above the Go target.
+
 ## Connectivity in 0.4.0
 
 Upgrade with `git pull --ff-only && docker compose up -d --build`. Retain the data volume and configuration. 0.4 reads 0.3 neighbors and continues snapshot exchange with 0.3. Signed peer exchange (PEX) requires two public 0.4 nodes.
 
-SeeDNS is a caching DNS forwarder by default. Local cache hits take precedence. Eligible public misses try peers before Cloudflare DoH. Private zones configured in `forward` use only the designated local resolvers. Ordinary upstream answers remain local. Pinned sets refresh separately. The DHT carries group provider announcements. DNS data travels over peer streams.
+SeeDNS is a caching DNS forwarder by default. Local cache hits take precedence. With the default strategy a public miss goes directly to Cloudflare DoH while it is available. Private zones configured in `forward` use only the designated local resolvers. Ordinary upstream answers remain local. Pinned sets refresh separately. The DHT carries group provider announcements. DNS data travels over peer streams.
 
 QUIC, TCP and relayed routes use staggered dialing when available. AutoRelay seeks two reservations from SeeDNS volunteers and connected libp2p nodes advertising Circuit Relay v2. Hole punching can upgrade a relay path to direct. There is no guarantee of relay capacity or connectivity through restrictive NAT. Serving as a relay remains opt-in. A reachable volunteer with `relay: true` also provides rate-limited AutoNAT checks. SeeDNS does not enable UPnP port mapping.
 
@@ -69,7 +82,7 @@ The [local report](http://127.0.0.1:53057/v1/diagnostics) contains version, mode
 
 ## Dynamic exchange in 0.3.0
 
-The catalog now pins names for recurring warmup. With `catalog: []` a new node can bootstrap entirely from available peers. Offline coverage depends on reachable providers and unexpired data.
+The catalog now pins names for recurring warmup. With `catalog: []` a new node can bootstrap entirely from available peers. Offline coverage depends on available proofs, signature validity and reachable providers.
 
 | sharing | Behavior |
 |---|---|
@@ -77,7 +90,7 @@ The catalog now pins names for recurring warmup. With `catalog: []` a new node c
 | popular | Additionally contribute eligible, frequently requested A/AAAA records |
 | off | Retain static catalog exchange only. Disable dynamic imports and group lookup |
 
-On eligible cache misses the node first asks neighbors for a group of records. Public nodes can also discover providers of that group via Kademlia. The peer search budget is 200 ms with upstreams or 2.5 seconds without them. Group requests are coalesced and rate limited. Provider advertisements can outlive the DNS answers. A miss falls back to the encrypted resolver pool or SERVFAIL.
+During peer fallback the node asks neighbors for a group of records. Public nodes can also discover providers of that group via Kademlia. The peer search budget is 200 ms with upstreams or 2.5 seconds without them. Group requests are coalesced and rate limited. Provider advertisements can outlive the DNS answers. Without an eligible answer the request ends in SERVFAIL.
 
 ### Try a new name across three hosts
 
@@ -90,7 +103,7 @@ sleep 6
 docker compose exec seedns /seedns cache stats
 ```
 
-Use a direct signed answer outside the current shared cache. Check for AD and an increase in `dynamic.promotions`. By default `min_hits: 3` counts requests for a name and type over a ten-minute window, including cache hits. One client can reach this threshold. Every five seconds the node processes a bounded batch of candidates. Only registrable public domains and their www hosts qualify. All links in a contributed alias chain must meet that rule. Recently popular dynamic sets can refresh with at most 30 seconds remaining. Expired sets are never served.
+Use a direct signed answer outside the current shared cache. Check for AD and an increase in `dynamic.promotions`. By default `min_hits: 3` counts requests for a name and type over a ten-minute window, including cache hits. One client can reach this threshold. Every five seconds the node processes a bounded batch of candidates. Only registrable public domains and their www hosts qualify. All links in a contributed alias chain must meet that rule. Recently popular dynamic sets can refresh with at most 30 seconds remaining. Only the emergency policy above permits stale answers.
 
 On a second host with a fresh volume, run the following. A third node can bootstrap from either host. Peers need direct or relayed connectivity.
 

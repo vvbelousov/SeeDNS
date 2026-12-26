@@ -19,41 +19,59 @@ import (
 )
 
 type upstream struct {
-	raw   string
-	mu    sync.Mutex
-	info  endpointInfo
-	retry time.Time
+	raw    string
+	mu     sync.Mutex
+	info   endpointInfo
+	retry  time.Time
+	streak int
+	idle   []*dns.Conn
 }
 type endpointInfo struct {
-	Address  string    `json:"address"`
-	State    string    `json:"state"`
-	Latency  float64   `json:"latencyMs"`
-	Success  uint64    `json:"success"`
-	Failures uint64    `json:"failures"`
-	Last     time.Time `json:"last"`
+	DownSince time.Time `json:"downSince,omitzero"`
+	Address   string    `json:"address"`
+	State     string    `json:"state"`
+	Latency   float64   `json:"latencyMs"`
+	Success   uint64    `json:"success"`
+	Failures  uint64    `json:"failures"`
+	Last      time.Time `json:"last"`
 }
 
 func (u *upstream) status() endpointInfo { u.mu.Lock(); defer u.mu.Unlock(); return u.info }
 func (u *upstream) exchange(ctx context.Context, q *dns.Msg, budget time.Duration) ([]byte, error) {
 	start := time.Now()
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	raw, err := exchange(ctx, u.raw, q)
-	if err == nil {
-		var m dns.Msg
-		_ = m.Unpack(raw)
-		if m.Rcode == dns.RcodeServerFailure || m.Rcode == dns.RcodeRefused {
-			err = invalid
-		}
+	raw, err := u.send(ctx, u.raw, q)
+	if err != nil && parent.Err() == context.Canceled {
+		return nil, err
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.info.Last = time.Now()
-	if err != nil {
-		u.info.State = "down"
+	if err == invalid {
+		// A malformed reply is a policy failure, not evidence of an outage.
 		u.info.Failures++
-		u.retry = time.Now().Add(20 * time.Second)
+		u.info.State = "degraded"
+		u.info.DownSince = time.Time{}
+		u.retry = time.Time{}
+		u.streak = 0
+		return nil, invalid
+	}
+	if err != nil {
+		u.info.Failures++
+		u.streak++
+		u.info.State = "degraded"
+		if u.streak >= 3 {
+			u.info.State = "down"
+			if u.info.DownSince.IsZero() {
+				u.info.DownSince = time.Now()
+			}
+			u.retry = time.Now().Add(20 * time.Second)
+		}
 	} else {
+		u.streak = 0
+		u.info.DownSince = time.Time{}
 		ms := float64(time.Since(start).Microseconds()) / 1000
 		if u.info.Success > 0 {
 			ms = u.info.Latency*.75 + ms*.25
@@ -63,9 +81,18 @@ func (u *upstream) exchange(ctx context.Context, q *dns.Msg, budget time.Duratio
 		u.info.Success++
 		u.retry = time.Time{}
 	}
+	if err == nil {
+		var reply dns.Msg
+		if reply.Unpack(raw) != nil || (reply.Rcode != dns.RcodeSuccess && reply.Rcode != dns.RcodeNameError) {
+			return nil, invalid
+		}
+	}
 	return raw, err
 }
 func exchange(ctx context.Context, addr string, q *dns.Msg) ([]byte, error) {
+	return (*upstream)(nil).send(ctx, addr, q)
+}
+func (u *upstream) send(ctx context.Context, addr string, q *dns.Msg) ([]byte, error) {
 	var raw []byte
 	var m dns.Msg
 	if strings.HasPrefix(addr, "http") {
@@ -109,7 +136,13 @@ func exchange(ctx context.Context, addr string, q *dns.Msg) ([]byte, error) {
 			client.Timeout = 6 * time.Second
 			client.TLSConfig = &tls.Config{ServerName: u.Hostname(), MinVersion: tls.VersionTLS12}
 		}
-		a, _, err := client.ExchangeContext(ctx, wire, addr)
+		var a *dns.Msg
+		var err error
+		if client.Net == "tcp-tls" && u != nil {
+			a, err = u.dot(ctx, &client, wire, addr)
+		} else {
+			a, _, err = client.ExchangeContext(ctx, wire, addr)
+		}
 		if err == nil && a.Truncated && client.Net == "udp" {
 			client.Net = "tcp"
 			a, _, err = client.ExchangeContext(ctx, wire, addr)
@@ -156,8 +189,14 @@ func (r *resolver) query(ctx context.Context, n string, t uint16, do bool) ([]by
 	for _, u := range r.pool {
 		u.mu.Lock()
 		score := u.info.Latency
-		if time.Now().Before(u.retry) {
+		if !u.retry.IsZero() {
+			if time.Now().Before(u.retry) {
+				u.mu.Unlock()
+				continue
+			}
 			score += 100000
+		} else if u.streak > 0 {
+			score += 10000
 		}
 		u.mu.Unlock()
 		list = append(list, candidate{u, score})
@@ -174,6 +213,9 @@ func (r *resolver) query(ctx context.Context, n string, t uint16, do bool) ([]by
 		if len(list) > 1 {
 			budget = 2400 * time.Millisecond
 		}
+		if !c.u.reserve() {
+			continue
+		}
 		if raw, e := c.u.exchange(ctx, q, budget); e == nil {
 			return raw, nil
 		} else if e == invalid {
@@ -187,12 +229,13 @@ func (r *resolver) query(ctx context.Context, n string, t uint16, do bool) ([]by
 }
 func (r *resolver) probe(ctx context.Context) {
 	for ctx.Err() == nil {
+		var wg sync.WaitGroup
 		for _, u := range r.pool {
-			if ctx.Err() != nil {
-				return
+			if u.reserve() {
+				wg.Go(func() { _, _ = u.exchange(ctx, question(".", dns.TypeNS, false), 6*time.Second) })
 			}
-			_, _ = u.exchange(ctx, question(".", dns.TypeNS, false), 6*time.Second)
 		}
+		wg.Wait()
 		select {
 		case <-ctx.Done():
 			return
@@ -238,4 +281,67 @@ func safeRecords(records []dns.RR) bool {
 		}
 	}
 	return true
+}
+
+// Allow a single retry after the breaker cooldown, including health checks.
+func (u *upstream) reserve() bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.retry.IsZero() {
+		return true
+	}
+	if time.Now().Before(u.retry) {
+		return false
+	}
+	u.retry = time.Now().Add(20 * time.Second)
+	return true
+}
+
+func (u *upstream) closeIdle() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	for _, c := range u.idle {
+		_ = c.Close()
+	}
+	u.idle = nil
+}
+
+// A connection has one owner at a time. Retry once on a closed idle socket.
+func (u *upstream) dot(ctx context.Context, client *dns.Client, q *dns.Msg, addr string) (*dns.Msg, error) {
+	u.mu.Lock()
+	var c *dns.Conn
+	if n := len(u.idle); n > 0 {
+		c = u.idle[n-1]
+		u.idle = u.idle[:n-1]
+	}
+	u.mu.Unlock()
+	for {
+		reused := c != nil
+		var err error
+		if !reused {
+			c, err = client.DialContext(ctx, addr)
+			if err != nil {
+				return nil, err
+			}
+		}
+		a, _, err := client.ExchangeWithConnContext(ctx, q, c)
+		if err == nil && a != nil && a.Id == q.Id && a.Response && len(a.Question) == 1 && a.Question[0] == q.Question[0] {
+			u.mu.Lock()
+			if len(u.idle) < 2 {
+				u.idle = append(u.idle, c)
+			} else {
+				_ = c.Close()
+			}
+			u.mu.Unlock()
+			return a, nil
+		}
+		_ = c.Close()
+		if err == nil {
+			return nil, invalid
+		}
+		if !reused || ctx.Err() != nil {
+			return nil, err
+		}
+		c = nil
+	}
 }

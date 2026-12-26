@@ -227,6 +227,7 @@ func (m *mesh) status() map[string]any {
 }
 func (m *mesh) metrics(reg *prometheus.Registry) {
 	for name, counter := range map[string]*atomic.Uint64{
+		"diversity_rejections":  &m.links.diversityRejected,
 		"reservations_accepted": &m.links.relayPool.tracker.accepted,
 		"reservation_errors":    &m.links.relayPool.tracker.rejected,
 		"pex_learned":           &m.links.pexLearned,
@@ -246,6 +247,18 @@ func (m *mesh) metrics(reg *prometheus.Registry) {
 		reg.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "seedns_" + name + "_total", Help: "SeeDNS " + name}, func() float64 { return float64(counter.Load()) }))
 	}
 	gauges := map[string]func() float64{
+		"clock_ok": func() float64 {
+			if m.resolver.clockOK() {
+				return 1
+			}
+			return 0
+		},
+		"emergency_active": func() float64 {
+			if m.resolver.emergencyReady() {
+				return 1
+			}
+			return 0
+		},
 		"relay_reservations":     func() float64 { return float64(relayCount(m.addresses())) },
 		"relay_candidates":       func() float64 { return float64(len(m.links.relayPool.candidates())) },
 		"dynamic_entries":        func() float64 { return float64(m.resolver.dynamicStats()["active"].(int)) },

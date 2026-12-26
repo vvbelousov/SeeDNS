@@ -48,3 +48,32 @@ resources:
 #   threshold: 2
 #   dynamic: true          # receiver, requires two or more pinned signers
 #   publish_unsigned: true # publisher, requires sharing: popular
+
+# adaptive starts with encrypted upstreams unless all breakers are open.
+# Other options: upstream-first, peer-first.
+strategy: adaptive
+emergency:
+  enabled: true
+  max_age_hours: 24  # 1..72, always limited by DNSSEC signature validity
+  peers: []          # optional reciprocal Peer IDs, separate from dial addresses
+bootstrap:
+  use_defaults: true
+  custom: []         # replace with DHT server multiaddresses in public mode
+  # custom: ["/ip4/192.168.10.5/tcp/4001/p2p/REPLACE_WITH_DHT_ID"]
+
+# Alternative to trust.publishers. Each group must independently reach threshold.
+# trust:
+#   dynamic: true
+#   threshold: 2
+#   regions:
+#     - name: near
+#       publishers: [PEER_ID_A, PEER_ID_B]
+#     - name: other
+#       publishers: [PEER_ID_C, PEER_ID_D]
+
+# Optional WSS hosting. Append /ip4/0.0.0.0/tcp/53055/tls/ws to listen above.
+# Mount both files read-only and make them accessible to UID 10001.
+# wss:
+#   certificate: /tls/fullchain.pem
+#   key: /tls/server.key
+# To dial, append /dns4/node.example.org/tcp/53055/tls/ws/p2p/PEER_ID to peers.

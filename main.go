@@ -24,12 +24,16 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const version = "0.4.0"
+const version = "0.5.0"
 
 //go:embed index.html
 var page []byte
 
 type Config struct {
+	WSS       WSS               `yaml:"wss"`
+	Strategy  string            `yaml:"strategy"`
+	Emergency Emergency         `yaml:"emergency"`
+	Bootstrap Bootstrap         `yaml:"bootstrap"`
 	Data      string            `yaml:"data"`
 	Mode      string            `yaml:"mode"`
 	DoH       string            `yaml:"doh"`
