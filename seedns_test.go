@@ -126,16 +126,16 @@ func TestDHTBootstrap(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if _, e := seed.disc.Advertise(ctx, room); e != nil {
-		t.Fatal(e)
-	}
-	// No publisher address is handed to the consumer.
-	go client.discover(ctx)
+	// From here only the normal announcement and discovery loops run.
+	// No publisher address, explicit advertise or extra discovery call.
 	for cr.importsValue() == 0 {
 		if ctx.Err() != nil {
 			t.Fatal("not imported")
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+	if seed.links.announcements.Load() == 0 || client.links.announcements.Load() == 0 {
+		t.Fatal("missing automatic DHT advertisement")
 	}
 	if e := client.h.Network().ClosePeer(seed.h.ID()); e != nil {
 		t.Fatal(e)

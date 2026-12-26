@@ -218,6 +218,16 @@ func startMesh(parent context.Context, c Config, r *resolver) (*mesh, error) {
 		m.run(func() { m.discover(ctx) })
 		m.run(func() {
 			for ctx.Err() == nil {
+				// Publishing before Kademlia has a route immediately fails on
+				// cold starts. Wait for the first route rather than a full retry.
+				if m.router.RoutingTable().Size() == 0 {
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(time.Second):
+						continue
+					}
+				}
 				prior := m.advertisement()
 				delay := 15 * time.Second
 				if _, e := m.disc.Advertise(ctx, room); e == nil {
@@ -235,13 +245,14 @@ func startMesh(parent context.Context, c Config, r *resolver) (*mesh, error) {
 				// Re-announce when AutoRelay obtains a reservation, rather than
 				// leaving stale provider addresses until the next regular refresh.
 				deadline := time.Now().Add(delay)
+				generation := m.links.changes.Load()
 				for time.Now().Before(deadline) {
 					select {
 					case <-ctx.Done():
 						return
-					case <-time.After(10 * time.Second):
+					case <-time.After(min(10*time.Second, time.Until(deadline))):
 					}
-					if prior != m.advertisement() {
+					if prior != m.advertisement() || generation != m.links.changes.Load() {
 						break
 					}
 				}
