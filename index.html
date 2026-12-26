@@ -20,6 +20,9 @@ footer{padding:20px 4px;font-size:13px}a{color:#19564a}footer span{margin-right:
 #period{cursor:pointer}.muted{color:#658174}.dot{color:#268276}.light{color:#8eac32}.warn{color:#a44920}
 @media(max-width:850px){section:not(.cards){display:grid;grid-template-columns:100%}.cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}article,.detail{padding:15px;min-width:0}b{font-size:27px}}
 @media(max-width:530px){dl{grid-template-columns:1fr;gap:4px}dd{margin-bottom:6px}small{font-size:12px}section{gap:9px}header{gap:7px}aside{font-size:11px;padding:7px 9px}}
+.paths{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px}.paths dl{margin:0;grid-template-columns:120px 1fr}.paths dd{text-align:right}.paths dl+dl{border-left:1px solid #d5dfd4;padding-left:18px}
+#phase{border-radius:8px;padding:2px 9px;font-weight:600}
+@media(max-width:980px){.paths{grid-template-columns:1fr;gap:12px}.paths dl+dl{border-left:none;border-top:1px solid #d5dfd4;padding:12px 0 0}}
 </style>
 <main><header><svg width="41" height="41" viewBox="0 0 44 44" aria-hidden="true"><rect width="44" height="44" rx="14" fill="#143933"/><path d="M5 22Q22 1 39 22Q22 43 5 22Z" fill="#c5f477"/><circle cx="22" cy="22" r="7" fill="#143933"/><circle cx="25" cy="19" r="2" fill="white"/></svg><strong>SeeDNS</strong><aside id="state" role="status">Connecting</aside></header>
 <h1>Node overview</h1><p id="caption">Reading local status…</p>
@@ -29,7 +32,9 @@ footer{padding:20px 4px;font-size:13px}a{color:#19564a}footer span{margin-right:
 <div class="legend"><span id="from"></span><span><span class="dot">■ Queries</span>　<span class="light">■ Cache hits</span></span><span>Now</span></div></article>
 <article><div class="row"><h2>Local topology</h2><small id="nat"></small></div>
 <svg id="map" role="img" aria-label="Connected SeeDNS neighbors"></svg><div class="legend" id="links"></div></article></section>
-<div class="detail"><div class="row"><h2>SeeDNS peers</h2><small id="summary"></small></div><div class="scroll"><table><thead><tr><th>Peer ID</th><th>Transport</th><th>Connection</th><th>RTT</th><th>Received</th><th>Sent</th><th>Imports</th><th>Last exchange</th></tr></thead><tbody id="peers"></tbody></table></div></div>
+<div class="detail"><div class="row"><h2>Connectivity</h2><small id="phase"></small><a style="margin-left:auto" download="seedns-diagnostics.json" href="/v1/diagnostics">Download diagnostics ↓</a></div>
+<p id="advice"></p><div class="paths"><dl id="reach"></dl><dl id="relay"></dl><dl id="recovery"></dl></div></div>
+<div class="detail" style="margin-top:15px"><div class="row"><h2>SeeDNS peers</h2><small id="summary"></small></div><div class="scroll"><table><thead><tr><th>Peer ID</th><th>Transport</th><th>Connection</th><th>RTT</th><th>Received</th><th>Sent</th><th>Imports</th><th>Last exchange</th></tr></thead><tbody id="peers"></tbody></table></div></div>
 <section><article><h2>Dynamic cache</h2><dl id="dynamic"></dl></article><article><h2>Discovery</h2><dl id="buckets"></dl></article></section>
 <section><article><h2>Resolver</h2><dl id="resolver"></dl></article><article><h2>Peer network</h2><dl id="network"></dl></article></section>
 <div class="detail"><h2>Upstreams</h2><div class="scroll"><table><thead><tr><th>Endpoint</th><th>Health</th><th>Latency</th><th>Success</th><th>Failure</th></tr></thead><tbody id="ups"></tbody></table></div></div>
@@ -61,7 +66,8 @@ function draw(){
  map.replaceChildren()
  neighbors.forEach((v,i)=>{const a=i*2*Math.PI/neighbors.length,x=cx+Math.cos(a)*cx*.71,y=96+Math.sin(a)*74
  svg(map,'line',{x1:cx,y1:96,x2:x,y2:y,stroke:'#639384','stroke-width':2,'stroke-dasharray':v.connection=='relay'?'4 4':'none'})
- const g=svg(map,'g',{});svg(g,'circle',{cx:x,cy:y,r:8,fill:v.connection=='relay'?'#ec9e5e':'#268276'});svg(g,'title',{},v.id)
+ if(v.connection=='relay')svg(map,'rect',{x:(cx+x)/2-4,y:(96+y)/2-4,width:8,height:8,fill:'#cb702c'})
+ const g=svg(map,'g',{});svg(g,'circle',{cx:x,cy:y,r:8,fill:v.connection=='relay'?'#ec9e5e':'#268276'});svg(g,'title',{},v.id+' · '+v.connection+' · '+v.transport)
  svg(g,'text',{x,y:y+19,'text-anchor':'middle','font-size':11,fill:'#143933'},v.id.slice(-5))})
  svg(map,'circle',{cx,cy:96,r:22,fill:'#143933'});svg(map,'text',{x:cx,y:100,'text-anchor':'middle',fill:'#c5f477','font-size':12},'You')
  if(!neighbors.length)svg(map,'text',{x:cx,y:145,'text-anchor':'middle',fill:'#486358'},'No active snapshot peers')
@@ -76,6 +82,12 @@ async function refresh(){
  put('caption',({isolated:'No healthy upstream or recent peer connection. Cached answers may still be available.',degraded:'Upstream available. Waiting for a recent snapshot from a connected peer.',online:'Upstream and peer exchange are available.', 'mesh-only':'No healthy upstream. Only cached and peer data are available for public names.'})[n.state])
  put('verified',n.verified+'/'+n.catalog);put('queries',fmt(s.queries));put('hits',(100*s.hitRatio).toFixed(1)+'%');put('imports',fmt(n.imports))
  put('nat','AutoNAT · '+t.reachability);put('links',t.direct+' direct · '+t.relayed+' relay · '+n.routing+' DHT'+(t.direct+t.relayed>12?' · showing 12':''))
+ const stages={'dht-bootstrap':'Waiting for DHT routes. Check system DNS and outbound connectivity.','no-peers':'DHT is available. Waiting for SeeDNS peers to advertise usable addresses.','no-private-peers':'Private mode requires an explicit peer list.',connecting:'Trying known routes over QUIC, TCP or a relay.','retry-backoff':'Dials failed. Retrying stored routes automatically.','waiting-snapshot':'Waiting for a signed snapshot from a connected peer.',exchanging:'Recent signed snapshot received. Imports count newer verified records only.'}
+ put('phase',t.stage.replaceAll('-',' '));el('phase').className=t.stage=='exchanging'?'up':'down'
+ put('advice',stages[t.stage]+(t.reachability=='Private' && t.relayState=='no-candidates'?' No relay candidates yet. Inbound connections may fail.':''))
+ details('reach',{'UDP mapping':t.natUDP,'TCP mapping':t.natTCP,'Network changes':t.changes,'DHT / PEX routes':t.discoveries+' / '+t.pexLearned})
+ details('relay',{'Relay status':t.relayState,'Candidates':t.relayCandidates,'Relays in use':t.relayReservations,'Accepted / errors':t.reservationsAccepted+' / '+t.reservationErrors})
+ details('recovery',{'Proven / restored':t.proven+' / '+t.restored,'Retry queue':t.backoff,'Recovered':t.reconnects,'Last failure':t.lastFailure?t.lastFailure+' · '+t.failureAgoSeconds+'s ago':'None'})
  put('summary',n.topicPeers+' topic peers · '+n.neighbors+' discovered')
  table('peers',n.peers.map(v=>[v.id,v.transport||'—',v.connection+' '+v.direction,v.rttMs?ms(v.rttMs):'—',bytes(v.received),bytes(v.sent),v.imports,stamp(v.last)]),'No exchange yet. DHT nodes only provide routing.')
  table('ups',n.upstreams.map(v=>[v.address,v.state,v.success?ms(v.latencyMs):'—',v.success,v.failures]),'Upstreams disabled')

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -27,7 +26,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/p2p/discovery/routing"
-	"github.com/libp2p/go-libp2p/p2p/host/autorelay"
+	"github.com/libp2p/go-libp2p/p2p/net/swarm"
 	"github.com/libp2p/go-libp2p/p2p/protocol/holepunch"
 	ma "github.com/multiformats/go-multiaddr"
 	manet "github.com/multiformats/go-multiaddr/net"
@@ -64,6 +63,8 @@ func (g gate) InterceptSecured(_ network.Direction, id peer.ID, _ network.ConnMu
 func (g gate) InterceptUpgraded(network.Conn) (bool, control.DisconnectReason) { return true, 0 }
 
 type mesh struct {
+	links                                connectivity
+	rediscover                           chan struct{}
 	routes                               routes
 	h                                    host.Host
 	router                               *dht.IpfsDHT
@@ -148,25 +149,13 @@ func startMesh(parent context.Context, c Config, r *resolver) (*mesh, error) {
 		g.allow[p.ID] = true
 		m.static = append(m.static, *p)
 	}
-	relayCandidates := make(chan peer.AddrInfo, 32)
-	opts := []libp2p.Option{libp2p.Identity(m.priv), libp2p.ListenAddrStrings(c.Listen...), libp2p.ConnectionGater(g), libp2p.DisableMetrics(), libp2p.BandwidthReporter(m.bandwidth)}
+	m.initConnectivity()
+	m.rediscover = make(chan struct{}, 1)
+	opts := []libp2p.Option{libp2p.Identity(m.priv), libp2p.ListenAddrStrings(c.Listen...), libp2p.ConnectionGater(g), libp2p.DisableMetrics(), libp2p.SwarmOpts(swarm.WithDialRanker(dialSchedule)), libp2p.BandwidthReporter(m.bandwidth)}
 	if !g.private && !g.lab {
-		opts = append(opts, libp2p.EnableHolePunching(holepunch.WithTracer(m)), libp2p.EnableAutoRelayWithPeerSource(func(c context.Context, n int) <-chan peer.AddrInfo {
-			out := make(chan peer.AddrInfo, n)
-			for i := 0; i < n; i++ {
-				select {
-				case p := <-relayCandidates:
-					out <- p
-				default:
-					close(out)
-					return out
-				}
-			}
-			close(out)
-			return out
-		}, autorelay.WithMinCandidates(1), autorelay.WithMinInterval(30*time.Second)))
+		opts = append(opts, libp2p.EnableHolePunching(holepunch.WithTracer(m)), libp2p.EnableAutoRelayWithPeerSource(m.links.relayPool.source, m.links.relayPool.options()...))
 		if c.Relay {
-			opts = append(opts, libp2p.EnableRelayService())
+			opts = append(opts, libp2p.EnableRelayService(), libp2p.EnableNATService(), libp2p.AutoNATServiceRateLimit(30, 3, time.Minute))
 		}
 	}
 	m.h, err = libp2p.New(opts...)
@@ -196,6 +185,10 @@ func startMesh(parent context.Context, c Config, r *resolver) (*mesh, error) {
 	if err != nil {
 		return nil, err
 	}
+	m.restoreRoutes()
+	if !g.private {
+		m.h.SetStreamHandler(pexID, m.servePeers)
+	}
 	m.h.SetStreamHandler(streamID, m.handle)
 	m.h.SetStreamHandler(deltaID, m.handle)
 	if r.cfg.Sharing != "off" {
@@ -204,20 +197,6 @@ func startMesh(parent context.Context, c Config, r *resolver) (*mesh, error) {
 	m.run(func() { m.monitor(ctx) })
 	if !g.lab {
 		m.run(func() { r.probe(ctx) })
-	}
-	if !g.private && !g.lab {
-		if b, cl, e := r.db.Get([]byte("neighbors")); e == nil {
-			var prior []peer.AddrInfo
-			if json.Unmarshal(b, &prior) == nil {
-				for _, p := range prior {
-					if len(m.known) >= c.Resources.Peers {
-						break
-					}
-					m.known[p.ID] = p
-				}
-			}
-			cl.Close()
-		}
 	}
 	if err = m.router.Bootstrap(ctx); err != nil {
 		return nil, err
@@ -236,16 +215,22 @@ func startMesh(parent context.Context, c Config, r *resolver) (*mesh, error) {
 		}
 	})
 	if !g.private {
-		m.run(func() { m.discover(ctx, relayCandidates) })
+		m.run(func() { m.discover(ctx) })
 		m.run(func() {
 			for ctx.Err() == nil {
 				prior := m.advertisement()
-				delay := time.Minute
+				delay := 15 * time.Second
 				if _, e := m.disc.Advertise(ctx, room); e == nil {
+					m.links.announcements.Add(1)
 					delay = 2 * time.Hour
+				} else {
+					m.links.announceErrors.Add(1)
 				}
 				if c.Relay && network.Reachability(m.reach.Load()) == network.ReachabilityPublic {
-					_, _ = m.disc.Advertise(ctx, room+".relay")
+					if _, err := m.disc.Advertise(ctx, room+".relay"); err != nil {
+						m.links.announceErrors.Add(1)
+						delay = time.Minute
+					}
 				}
 				// Re-announce when AutoRelay obtains a reservation, rather than
 				// leaving stale provider addresses until the next regular refresh.
@@ -254,7 +239,7 @@ func startMesh(parent context.Context, c Config, r *resolver) (*mesh, error) {
 					select {
 					case <-ctx.Done():
 						return
-					case <-time.After(30 * time.Second):
+					case <-time.After(10 * time.Second):
 					}
 					if prior != m.advertisement() {
 						break
@@ -285,6 +270,9 @@ func (m *mesh) close() {
 		_ = m.h.Close()
 	}
 	m.wg.Wait()
+	if m.h != nil && m.router != nil {
+		m.saveRoutes()
+	}
 }
 func (m *mesh) wake() {
 	select {
@@ -292,10 +280,15 @@ func (m *mesh) wake() {
 	default:
 	}
 }
-func (m *mesh) discover(ctx context.Context, relays chan peer.AddrInfo) {
+func (m *mesh) discover(ctx context.Context) {
 	for ctx.Err() == nil {
+		cold := m.router.RoutingTable().Size() == 0
+		if cold {
+			m.links.bootstrap.Add(1)
+			_ = m.router.Bootstrap(ctx)
+		}
 		for _, ns := range []string{room, room + ".relay"} {
-			query, cancel := context.WithTimeout(ctx, 20*time.Second)
+			query, cancel := context.WithTimeout(ctx, 10*time.Second)
 			found, e := m.disc.FindPeers(query, ns, discovery.Limit(min(128, m.config.Resources.Peers)))
 			if e == nil {
 				for p := range found {
@@ -303,26 +296,33 @@ func (m *mesh) discover(ctx context.Context, relays chan peer.AddrInfo) {
 						continue
 					}
 					if ns != room {
-						select {
-						case relays <- p:
-						default:
-						}
+						m.links.relayPool.add(p, true, m.config.lab)
 						continue
 					}
-					m.lock.Lock()
-					if _, exists := m.known[p.ID]; exists || len(m.known) < m.config.Resources.Peers {
-						m.known[p.ID] = p
+					if m.learn(p, "dht") {
+						m.links.discoveries.Add(1)
+						m.wake()
 					}
-					m.lock.Unlock()
-					m.wake()
 				}
 			}
 			cancel()
 		}
+		pause := 45 * time.Second
+		m.lock.Lock()
+		if cold || time.Since(m.lastPull) > 150*time.Second {
+			pause = 12 * time.Second
+		}
+		m.lock.Unlock()
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(45 * time.Second):
+		case <-time.After(5 * time.Second):
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-m.rediscover:
+		case <-time.After(pause - 5*time.Second):
 		}
 	}
 }
@@ -350,9 +350,13 @@ func (m *mesh) pull(parent context.Context, p peer.AddrInfo) error {
 func (m *mesh) request(parent context.Context, p peer.AddrInfo, group byte) (result error) {
 	start := time.Now()
 	m.attempts.Add(1)
+	stage := "dial"
 	defer func() {
 		if result != nil {
 			m.failures.Add(1)
+			if parent.Err() == nil {
+				m.failStage(stage, result)
+			}
 		}
 	}()
 	ctx, cancel := context.WithTimeout(network.WithAllowLimitedConn(parent, "catalog"), 9*time.Second)
@@ -360,6 +364,7 @@ func (m *mesh) request(parent context.Context, p peer.AddrInfo, group byte) (res
 	if err := m.h.Connect(ctx, p); err != nil {
 		return err
 	}
+	stage = "stream"
 	protocols := []protocol.ID{deltaID, streamID}
 	if group != allBuckets {
 		protocols = []protocol.ID{bucketID}
@@ -368,6 +373,7 @@ func (m *mesh) request(parent context.Context, p peer.AddrInfo, group byte) (res
 	if err != nil {
 		return err
 	}
+	stage = "transfer"
 	defer s.Close()
 	defer setRequestDeadline(ctx, s)()
 	nonce := make([]byte, 32)
@@ -388,6 +394,7 @@ func (m *mesh) request(parent context.Context, p peer.AddrInfo, group byte) (res
 	if err != nil {
 		return err
 	}
+	stage = "invalid-snapshot"
 	if len(raw) < 66 || len(raw) > maxSnapshot+64 {
 		return invalid
 	}
@@ -430,78 +437,10 @@ func (m *mesh) request(parent context.Context, p peer.AddrInfo, group byte) (res
 	m.note(p.ID, true, accepted, time.Since(start))
 	return nil
 }
-func (m *mesh) syncLoop(ctx context.Context) {
-	for {
-		m.lock.Lock()
-		targets := append([]peer.AddrInfo(nil), m.static...)
-		seen := map[peer.ID]bool{}
-		for _, p := range targets {
-			seen[p.ID] = true
-		}
-		for _, p := range m.known {
-			if !seen[p.ID] {
-				targets = append(targets, p)
-				seen[p.ID] = true
-			}
-		}
-		for id := range m.records {
-			if !seen[id] && len(m.h.Network().ConnsToPeer(id)) > 0 {
-				targets = append(targets, peer.AddrInfo{ID: id})
-			}
-		}
-		m.lock.Unlock()
-		if len(targets) > 3 {
-			offset := int(m.round.Load()) % len(targets)
-			targets = append(targets[offset:], targets[:offset]...)
-		}
-		before := m.resolver.importCount.Load()
-		successes := []peer.AddrInfo{}
-		for i, p := range targets {
-			if ctx.Err() != nil {
-				return
-			}
-			if i >= min(8, m.config.Resources.Peers) || len(successes) >= 3 {
-				break
-			}
-			if err := m.pull(ctx, p); err == nil {
-				if len(p.Addrs) == 0 {
-					p.Addrs = m.h.Peerstore().Addrs(p.ID)
-				}
-				successes = append(successes, p)
-			} else {
-				slog.Debug("catalog unavailable", "peer", p.ID, "err", err)
-				m.lock.Lock()
-				delete(m.known, p.ID)
-				m.lock.Unlock()
-			}
-		}
-		if len(successes) > 0 && m.config.Mode == "public" && !m.config.lab {
-			if b, err := json.Marshal(successes); err == nil {
-				_ = m.resolver.db.Set([]byte("neighbors"), b, nil)
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(5 * time.Second):
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-m.trigger:
-		case <-time.After(m.interval(len(successes), m.resolver.importCount.Load() > before)):
-		}
-	}
-}
 func (m *mesh) advertisement() string {
-	var relays []string
-	for _, a := range m.addresses() {
-		if strings.Contains(a, "/p2p-circuit") {
-			relays = append(relays, a)
-		}
-	}
-	sort.Strings(relays)
-	return network.Reachability(m.reach.Load()).String() + strings.Join(relays, ",")
+	a := m.addresses()
+	sort.Strings(a)
+	return network.Reachability(m.reach.Load()).String() + strings.Join(a, ",")
 }
 func (m *mesh) addresses() []string {
 	var result []string

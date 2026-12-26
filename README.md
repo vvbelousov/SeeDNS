@@ -6,7 +6,7 @@
 
 SeeDNS is an early Go implementation of a cooperative DNS cache. One executable, one container. It uses standard domain names. Start without an account, a list of trusted certificates or a hosted SeeDNS coordinator.
 
-**0.3.0 preview** learns new DNSSEC records from the mesh and can publish popular names with explicit opt-in. The default catalog requests ten A/AAAA sets from five zones. Local DNS can look up arbitrary names through encrypted upstreams. Coverage varies with signatures, TTLs and available peers. This is experimental software.
+**0.4.0 preview** learns new DNSSEC records from the mesh and can publish popular names with explicit opt-in. The default catalog requests ten A/AAAA sets from five zones. Local DNS can look up arbitrary names through encrypted upstreams. Coverage varies with signatures, TTLs and available peers. This is experimental software.
 
 ## Run on Linux
 
@@ -35,6 +35,37 @@ Use one method at a time. Host networking keeps the local DNS and dashboard on l
 | 127.0.0.1:53053 UDP/TCP | Local DNS |
 | 0.0.0.0:53054 UDP/TCP | QUIC v1 and TCP libp2p, no DNS recursion |
 | 127.0.0.1:53057 | [Dashboard](http://127.0.0.1:53057/), /healthz, /v1/status, /metrics |
+
+## Connectivity in 0.4.0
+
+Upgrade with `git pull --ff-only && docker compose up -d --build`. Retain the data volume and configuration. 0.4 reads 0.3 neighbors and continues snapshot exchange with 0.3. Signed peer exchange (PEX) requires two public 0.4 nodes.
+
+SeeDNS is a caching DNS forwarder by default. Local cache hits take precedence. Eligible public misses try peers before Cloudflare DoH. Private zones configured in `forward` use only the designated local resolvers. Ordinary upstream answers remain local. Pinned sets refresh separately. The DHT carries group provider announcements. DNS data travels over peer streams.
+
+QUIC, TCP and relayed routes use staggered dialing when available. AutoRelay seeks two reservations from SeeDNS volunteers and connected libp2p nodes advertising Circuit Relay v2. Hole punching can upgrade a relay path to direct. There is no guarantee of relay capacity or connectivity through restrictive NAT. Serving as a relay remains opt-in. A reachable volunteer with `relay: true` also provides rate-limited AutoNAT checks. SeeDNS does not enable UPnP port mapping.
+
+Failed neighbors retry with backoff. Successful peers are retained in Pebble for up to a day. Address changes trigger rediscovery and reannouncement. PEX shares signed external routes and stable peer IDs, including relay paths. Recipients can retain this information. Use private mode to isolate peer discovery.
+
+### Field check
+
+1. Start three public nodes on separate networks with `peers: []`. Allow a few minutes for discovery and run `docker compose exec seedns /seedns doctor`.
+2. Follow the new-name example below. Use a separate test installation with a fresh volume for offline checks. Disabling upstreams on a production resolver causes SERVFAIL on misses.
+3. Stop the publisher after import. Confirm a cached answer on the second node within TTL. Start a fresh third node without upstreams while the publisher is down. Check its answer, imports and statistics.p2p. Restart the publisher and verify recovery.
+4. Download diagnostics from the dashboard or run the command below on each host.
+
+```sh
+docker compose exec -T seedns /seedns diagnostics > seedns-diagnostics.json
+```
+
+The [local report](http://127.0.0.1:53057/v1/diagnostics) contains version, mode, uptime and aggregate counters. IP addresses, peer IDs, domain names, URLs, query history and raw errors are excluded. The detailed doctor, status and logs may include identifiers.
+
+| Report field | Interpretation |
+|---|---|
+| network.stage | dht-bootstrap means no DHT routes, no-peers means no usable SeeDNS routes, connecting means dialing, retry-backoff means waiting, exchanging means a connected peer and a recent snapshot |
+| network.natUDP / natTCP | Mapping estimates for private reachability only. Unknown includes insufficient observations. These values cannot establish CGNAT |
+| network.relayCandidates / relayReservations / relayed | Candidates, distinct advertised relays, peers currently connected through a relay |
+| network.lastFailure / failureAgoSeconds | Category and age of the last failed pull. It may have recovered |
+| network.pexLearned / restored / reconnects | New PEX paths, restored neighbors, successful background retries |
 
 ## Dynamic exchange in 0.3.0
 
@@ -79,7 +110,7 @@ Check `imports`, `cache.dynamic.active` and `statistics.p2p` in /v1/status. Back
 
 ## Upgrade and diagnostics
 
-From an existing checkout run `git pull --ff-only && docker compose up -d --build`. Keep the volume. Existing configurations enable community exchange on upgrade. Set SEEDNS_SHARING=off to retain the 0.2 static policy. No identity reset is needed. Group lookups require 0.3 peers. Keep the system clock synchronized.
+From an existing checkout run `git pull --ff-only && docker compose up -d --build`. Keep the volume. Existing configurations enable community exchange on upgrade. Set SEEDNS_SHARING=off to retain the 0.2 static policy. No identity reset is needed. Group lookups require 0.3 or later. Keep the system clock synchronized.
 
 ```sh
 docker compose exec seedns /seedns version

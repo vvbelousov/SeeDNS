@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -10,6 +11,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/event"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/proto"
 	"github.com/libp2p/go-libp2p/p2p/protocol/holepunch"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -40,7 +42,7 @@ func (m *mesh) Trace(e *holepunch.Event) {
 	}
 }
 func (m *mesh) monitor(ctx context.Context) {
-	sub, e := m.h.EventBus().Subscribe(new(event.EvtLocalReachabilityChanged))
+	sub, e := m.h.EventBus().Subscribe([]any{new(event.EvtLocalReachabilityChanged), new(event.EvtNATDeviceTypeChanged), new(event.EvtLocalAddressesUpdated), new(event.EvtPeerConnectednessChanged), new(event.EvtPeerIdentificationCompleted), new(event.EvtPeerProtocolsUpdated)})
 	if e != nil {
 		return
 	}
@@ -55,7 +57,32 @@ func (m *mesh) monitor(ctx context.Context) {
 			if !ok {
 				return
 			}
-			m.reach.Store(int32(x.(event.EvtLocalReachabilityChanged).Reachability))
+			switch ev := x.(type) {
+			case event.EvtLocalReachabilityChanged:
+				if m.reach.Swap(int32(ev.Reachability)) != int32(ev.Reachability) {
+					m.networkChange()
+				}
+			case event.EvtNATDeviceTypeChanged:
+				if ev.TransportProtocol == network.NATTransportUDP {
+					m.links.udpNAT.Store(int32(ev.NatDeviceType))
+				} else if ev.TransportProtocol == network.NATTransportTCP {
+					m.links.tcpNAT.Store(int32(ev.NatDeviceType))
+				}
+			case event.EvtLocalAddressesUpdated:
+				if m.config.Mode == "public" && !m.config.lab {
+					m.networkChange()
+				}
+			case event.EvtPeerConnectednessChanged:
+				m.connectionChanged(ev.Peer, ev.Connectedness)
+			case event.EvtPeerIdentificationCompleted:
+				if m.config.Mode == "public" && slices.Contains(ev.Protocols, proto.ProtoIDv2Hop) && !ev.Conn.Stat().Limited {
+					m.links.relayPool.add(peer.AddrInfo{ID: ev.Peer, Addrs: ev.ListenAddrs}, false, m.config.lab)
+				}
+			case event.EvtPeerProtocolsUpdated:
+				if m.config.Mode == "public" && slices.Contains(ev.Added, proto.ProtoIDv2Hop) {
+					m.links.relayPool.add(peer.AddrInfo{ID: ev.Peer, Addrs: m.h.Peerstore().Addrs(ev.Peer)}, false, m.config.lab)
+				}
+			}
 		case <-ticker.C:
 			m.resolver.stats.save(m.resolver.db)
 			m.bandwidth.TrimIdle(time.Now().Add(-time.Hour))
@@ -195,20 +222,32 @@ func (m *mesh) status() map[string]any {
 		}
 	}
 	netStats := map[string]any{"reachability": network.Reachability(m.reach.Load()).String(), "direct": direct, "relayed": relayed, "relayAddresses": circuits, "relayEnabled": m.config.Relay && m.config.Mode == "public", "holePunches": m.punches.Load(), "holePunchSuccess": m.punchOK.Load(), "sent": bw.TotalOut, "received": bw.TotalIn, "uploadBps": bw.RateOut, "downloadBps": bw.RateIn, "attempts": m.attempts.Load(), "failures": m.failures.Load(), "firstSnapshotMs": delay(first), "firstImportMs": delay(imported)}
+	m.connectivityStatus(netStats, addrs, meshUp)
 	return map[string]any{"version": version, "state": state, "uptime": int64(time.Since(m.started).Seconds()), "imports": r.importCount.Load(), "mode": m.config.Mode, "id": m.h.ID().String(), "addresses": addrs, "routing": m.router.RoutingTable().Size(), "neighbors": known, "topicPeers": len(m.topic.ListPeers()), "lastSnapshot": last, "verified": verified, "catalog": len(r.allowed), "dns": m.config.DNS, "lan": m.config.LAN, "peers": peers, "network": netStats, "upstreams": up, "cache": r.cacheStatus(), "statistics": r.stats.summary(), "resources": m.config.Resources}
 }
 func (m *mesh) metrics(reg *prometheus.Registry) {
 	for name, counter := range map[string]*atomic.Uint64{
-		"bucket_lookups":       &m.resolver.exchange.lookups,
-		"bucket_hits":          &m.resolver.exchange.hits,
-		"bucket_searches":      &m.resolver.exchange.searches,
-		"bucket_announcements": &m.resolver.exchange.announcements,
-		"dynamic_promotions":   &m.resolver.exchange.promotions,
-		"dynamic_refreshes":    &m.resolver.exchange.refreshes,
+		"reservations_accepted": &m.links.relayPool.tracker.accepted,
+		"reservation_errors":    &m.links.relayPool.tracker.rejected,
+		"pex_learned":           &m.links.pexLearned,
+		"pex_exchanges":         &m.links.pexExchanges,
+		"reconnects":            &m.links.reconnects,
+		"network_changes":       &m.links.changes,
+		"relay_offers":          &m.links.relayPool.offered,
+		"announce_errors":       &m.links.announceErrors,
+		"route_save_errors":     &m.links.storeErrors,
+		"bucket_lookups":        &m.resolver.exchange.lookups,
+		"bucket_hits":           &m.resolver.exchange.hits,
+		"bucket_searches":       &m.resolver.exchange.searches,
+		"bucket_announcements":  &m.resolver.exchange.announcements,
+		"dynamic_promotions":    &m.resolver.exchange.promotions,
+		"dynamic_refreshes":     &m.resolver.exchange.refreshes,
 	} {
 		reg.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "seedns_" + name + "_total", Help: "SeeDNS " + name}, func() float64 { return float64(counter.Load()) }))
 	}
 	gauges := map[string]func() float64{
+		"relay_reservations":     func() float64 { return float64(relayCount(m.addresses())) },
+		"relay_candidates":       func() float64 { return float64(len(m.links.relayPool.candidates())) },
 		"dynamic_entries":        func() float64 { return float64(m.resolver.dynamicStats()["active"].(int)) },
 		"dht_peers":              func() float64 { return float64(m.router.RoutingTable().Size()) },
 		"topic_peers":            func() float64 { return float64(len(m.topic.ListPeers())) },

@@ -51,6 +51,7 @@ func (m *mesh) startExchange(ctx context.Context) {
 // outlive the records. The receiving peer independently verifies every reply.
 func (m *mesh) provide(ctx context.Context) {
 	var next [bucketCount]time.Time
+	var generation uint64
 	tick := time.NewTicker(10 * time.Second)
 	defer tick.Stop()
 	for {
@@ -60,6 +61,11 @@ func (m *mesh) provide(ctx context.Context) {
 		case now := <-tick.C:
 			if m.router.RoutingTable().Size() == 0 {
 				continue
+			}
+			if curr := m.links.changes.Load(); curr != generation {
+				// Re-advertise active groups gradually when relay paths or WAN addresses change.
+				generation = curr
+				next = [bucketCount]time.Time{}
 			}
 			var ready [bucketCount]bool
 			r := m.resolver
@@ -178,6 +184,9 @@ func (m *mesh) findBucket(parent context.Context, b byte, k, n string, t uint16,
 		}
 	}
 	for _, p := range m.known {
+		if s := m.links.routes[p.ID]; s != nil && time.Now().Before(s.Retry) {
+			continue
+		}
 		candidates = append(candidates, p)
 	}
 	m.lock.Unlock()
@@ -227,6 +236,7 @@ func (m *mesh) findBucket(parent context.Context, b byte, k, n string, t uint16,
 				found = nil
 				continue
 			}
+			p.Addrs = filterRoutes(p.Addrs, m.config.lab)
 			if len(p.Addrs) > 0 {
 				launch(p)
 			}

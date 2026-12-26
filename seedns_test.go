@@ -130,7 +130,7 @@ func TestDHTBootstrap(t *testing.T) {
 		t.Fatal(e)
 	}
 	// No publisher address is handed to the consumer.
-	go client.discover(ctx, make(chan peer.AddrInfo, 32))
+	go client.discover(ctx)
 	for cr.importsValue() == 0 {
 		if ctx.Err() != nil {
 			t.Fatal("not imported")

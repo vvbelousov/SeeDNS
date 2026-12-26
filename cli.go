@@ -71,9 +71,9 @@ func cli() error {
 	case "version":
 		fmt.Println("SeeDNS", version)
 		return nil
-	case "status", "doctor", "peers", "cache stats", "cache flush", "network stats":
+	case "status", "diagnostics", "doctor", "peers", "cache stats", "cache flush", "network stats":
 	default:
-		return fmt.Errorf("usage: seedns status | peers | doctor | cache stats | cache flush | network stats | version")
+		return fmt.Errorf("usage: seedns status | diagnostics | peers | doctor | cache stats | cache flush | network stats | version")
 	}
 	c, e := config()
 	if e != nil {
@@ -84,7 +84,11 @@ func cli() error {
 	if cmd == "cache flush" {
 		return requestFlush(c.Data)
 	}
-	resp, e := client.Get("http://" + c.UI + "/v1/status")
+	path := "/v1/status"
+	if cmd == "diagnostics" {
+		path = "/v1/diagnostics"
+	}
+	resp, e := client.Get("http://" + c.UI + path)
 	if e != nil {
 		return e
 	}
@@ -99,6 +103,8 @@ func cli() error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	switch cmd {
+	case "diagnostics":
+		return enc.Encode(v)
 	case "peers":
 		return enc.Encode(v["peers"])
 	case "cache stats":
@@ -135,6 +141,11 @@ func diagnose(c Config, v map[string]any) error {
 		return "pending"
 	}
 	last := v["lastSnapshot"]
+	fmt.Printf("Stage %v  NAT UDP %v / TCP %v  relay %v (%v reservations, %v candidates)\n", nw["stage"], nw["natUDP"], nw["natTCP"], nw["relayState"], nw["relayReservations"], nw["relayCandidates"])
+	fmt.Printf("PEX learned %v  restored %v  retrying %v  recovered %v\n", nw["pexLearned"], nw["restored"], nw["backoff"], nw["reconnects"])
+	if nw["lastFailure"] != "" {
+		fmt.Printf("Last failed pull %v (%v seconds ago)\n", nw["lastFailure"], nw["failureAgoSeconds"])
+	}
 	if nw["firstSnapshotMs"] == float64(-1) {
 		last = "none"
 	}
