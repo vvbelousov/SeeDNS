@@ -89,3 +89,8 @@ Override individual resource keys in YAML. Memory is a soft runtime target. Stor
 ## Development
 
 Use Go 1.26.6+ and `CGO_ENABLED=0 go build -o seedns .`. Run `go test ./...`, `go test -race ./...` and `go vet ./...`. The isolated suite includes three hosts, a relay with direct listeners shut, TLS, failover, malicious input and offline reuse. `go test -v -run TestPublicLookupOptIn -live` additionally contacts the configured single DoH endpoint. CI builds Linux amd64 and arm64. ARM hardware and real home NAT require field tests.
+## Compatibility policy
+
+Until 1.0.0, preview versions may introduce breaking changes when necessary. Check upgrade notes before updating, especially for peer protocols, configuration and stored data. The current 0.1 exchange support is specific to this preview.
+
+Starting with 1.0.0, updates must remain backward compatible with stable versions. New functionality must preserve existing clients, peer interoperability and upgrades with existing data.
