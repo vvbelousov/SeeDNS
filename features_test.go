@@ -342,3 +342,28 @@ func TestDoT(t *testing.T) {
 		t.Fatal(string(b), e)
 	}
 }
+
+// A single resolver has no failover candidate. Slow cold starts must have
+// enough time to complete under the client deadline.
+func TestSlowSingleProvider(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var q dns.Msg
+		_ = q.Unpack(b)
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(2600 * time.Millisecond):
+		}
+		m := new(dns.Msg).SetReply(&q)
+		rr, _ := dns.NewRR("cold.test. 10 IN A 192.0.2.1")
+		m.Answer = []dns.RR{rr}
+		raw, _ := m.Pack()
+		_, _ = w.Write(raw)
+	}))
+	defer server.Close()
+	_, r := labCatalog(t, anchors, "tcp/0", nil, server.URL)
+	if m := r.answer(t.Context(), question("cold.test.", dns.TypeA, false)); m.Rcode != 0 || len(m.Answer) != 1 {
+		t.Fatal(m)
+	}
+}

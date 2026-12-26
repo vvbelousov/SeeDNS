@@ -34,9 +34,9 @@ type endpointInfo struct {
 }
 
 func (u *upstream) status() endpointInfo { u.mu.Lock(); defer u.mu.Unlock(); return u.info }
-func (u *upstream) exchange(ctx context.Context, q *dns.Msg) ([]byte, error) {
+func (u *upstream) exchange(ctx context.Context, q *dns.Msg, budget time.Duration) ([]byte, error) {
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(ctx, 2400*time.Millisecond)
+	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	raw, err := exchange(ctx, u.raw, q)
 	if err == nil {
@@ -106,6 +106,7 @@ func exchange(ctx context.Context, addr string, q *dns.Msg) ([]byte, error) {
 			}
 			addr = net.JoinHostPort(u.Hostname(), port)
 			client.Net = "tcp-tls"
+			client.Timeout = 6 * time.Second
 			client.TLSConfig = &tls.Config{ServerName: u.Hostname(), MinVersion: tls.VersionTLS12}
 		}
 		a, _, err := client.ExchangeContext(ctx, wire, addr)
@@ -167,7 +168,13 @@ func (r *resolver) query(ctx context.Context, n string, t uint16, do bool) ([]by
 		if ctx.Err() != nil {
 			break
 		}
-		if raw, e := c.u.exchange(ctx, q); e == nil {
+		// Keep the full cold TLS handshake budget for a single endpoint.
+		// Leave time for failover when an alternative is configured.
+		budget := 6 * time.Second
+		if len(list) > 1 {
+			budget = 2400 * time.Millisecond
+		}
+		if raw, e := c.u.exchange(ctx, q, budget); e == nil {
 			return raw, nil
 		} else if e == invalid {
 			denied = true
@@ -184,7 +191,7 @@ func (r *resolver) probe(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			_, _ = u.exchange(ctx, question(".", dns.TypeNS, false))
+			_, _ = u.exchange(ctx, question(".", dns.TypeNS, false), 6*time.Second)
 		}
 		select {
 		case <-ctx.Done():

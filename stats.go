@@ -140,11 +140,14 @@ func (r *resolver) cacheStatus() map[string]any {
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	material := 0
 	for _, entries := range []map[string]cacheEntry{r.private, r.shared} {
 		for _, e := range entries {
 			switch {
 			case e.until <= now:
 				counts["STALE"]++
+			case e.source == "validation":
+				material++
 			case e.shared:
 				counts["SECURE"]++
 			case e.source == "local":
@@ -154,7 +157,7 @@ func (r *resolver) cacheStatus() map[string]any {
 			}
 		}
 	}
-	return map[string]any{"levels": counts, "bogusRejected": r.stats.bogus.Load(), "entries": len(r.private) + len(r.shared) + counts["TRUSTED"] - counts["STALE"], "packetBytes": r.bytes, "dbBytes": r.db.Metrics().DiskSpaceUsage()}
+	return map[string]any{"validationPackets": material, "levels": counts, "bogusRejected": r.stats.bogus.Load(), "entries": len(r.private) + len(r.shared) + counts["TRUSTED"] - counts["STALE"] - material, "packetBytes": r.bytes, "dbBytes": r.db.Metrics().DiskSpaceUsage()}
 }
 func (r *resolver) flush() error {
 	r.mu.Lock()
