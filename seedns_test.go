@@ -39,6 +39,11 @@ func signedFixture(t *testing.T, name, record string) (Proof, []*dns.DS) {
 	for _, zone := range []string{".", "test.", "example.test."} {
 		k := &dns.DNSKEY{Hdr: dns.RR_Header{Name: zone, Rrtype: dns.TypeDNSKEY, Class: 1, Ttl: 120}, Protocol: 3, Flags: 257, Algorithm: dns.ED25519}
 		signer, e := k.Generate(256)
+		// miekg/dns RRSIG.Sign rejects a zero KeyTag. Regenerate only
+		// synthetic test keys with that tag before constructing the DS.
+		for e == nil && k.KeyTag() == 0 {
+			signer, e = k.Generate(256)
+		}
 		if e != nil {
 			t.Fatal(e)
 		}

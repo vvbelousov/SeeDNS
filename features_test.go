@@ -374,3 +374,53 @@ func TestSlowSingleProvider(t *testing.T) {
 		t.Fatal(m)
 	}
 }
+
+func TestRemoteOverInboundCircuit(t *testing.T) {
+	hub, _ := labCatalog(t, anchors, "tcp/0", nil, "off")
+	svc, e := relay.New(hub.h)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer svc.Close()
+	var src *mesh
+	url, calls := unsignedServer(t, "192.0.2.7")
+	names := []string{"example.test."}
+	dst, r := labCatalog(t, anchors, "tcp/0", nil, "off", func(c *Config) {
+		priv, err := identity(c.Data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, _ := peer.IDFromPrivateKey(priv)
+		src, _ = labCatalog(t, anchors, "tcp/0", nil, url, func(s *Config) {
+			s.Remote.Clients = []string{id.String()}
+			s.Remote.Domains = names
+		})
+		c.Remote.Providers = []string{src.h.ID().String()}
+		c.Remote.Domains = names
+		c.Remote.Threshold = 1
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	if _, e = client.Reserve(ctx, dst.h, info(hub)); e != nil {
+		t.Fatal(e)
+	}
+	for _, node := range []*mesh{src, dst} {
+		nw := node.h.Network()
+		for _, addr := range nw.ListenAddresses() {
+			if _, e := addr.ValueForProtocol(ma.P_TCP); e == nil {
+				nw.(interface{ ListenClose(...ma.Multiaddr) }).ListenClose(addr)
+			}
+		}
+	}
+	via := ma.StringCast(fmt.Sprintf("%s/p2p/%s/p2p-circuit", hub.h.Addrs()[0], hub.h.ID()))
+	if e = src.pull(ctx, peer.AddrInfo{ID: dst.h.ID(), Addrs: []ma.Multiaddr{via}}); e != nil {
+		t.Fatal(e)
+	}
+
+	// Resolve in the reverse direction using the existing inbound circuit.
+	ans := r.answer(ctx, question(names[0], dns.TypeA, true))
+	conns := dst.h.Network().ConnsToPeer(src.h.ID())
+	if len(conns) != 1 || !conns[0].Stat().Limited || ans.Rcode != 0 || len(ans.Answer) != 1 || ans.AuthenticatedData || calls.Load() != 1 || dst.remote.trusted.Load() != 1 {
+		t.Fatal(ans, dst.remote.status())
+	}
+}
