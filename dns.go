@@ -20,30 +20,32 @@ import (
 )
 
 type cacheEntry struct {
-	packet []byte
-	until  int64
-	shared bool
-	source string
+	packet    []byte
+	until     int64
+	shared    bool
+	source    string
+	providers []string
 }
 type resolver struct {
-	started     time.Time
-	clockBad    atomic.Bool
-	staleLookup func(context.Context, string, uint16) cacheEntry
-	archive     map[string]int64
-	validation  chan struct{}
-	importCount atomic.Uint64
-	interests   map[string]interest
-	pending     map[string]candidate
-	exchange    exchangeStats
-	lookup      func(context.Context, string, uint16) cacheEntry
-	db          *pebble.DB
-	roots       []*dns.DS
-	cfg         Config
-	pool        []*upstream
-	stats       *statistics
-	trust       *trustCache
-	hot         map[string]uint64
-	bytes       int64
+	started      time.Time
+	clockBad     atomic.Bool
+	remoteLookup func(context.Context, string, uint16) cacheEntry
+	staleLookup  func(context.Context, string, uint16) cacheEntry
+	archive      map[string]int64
+	validation   chan struct{}
+	importCount  atomic.Uint64
+	interests    map[string]interest
+	pending      map[string]candidate
+	exchange     exchangeStats
+	lookup       func(context.Context, string, uint16) cacheEntry
+	db           *pebble.DB
+	roots        []*dns.DS
+	cfg          Config
+	pool         []*upstream
+	stats        *statistics
+	trust        *trustCache
+	hot          map[string]uint64
+	bytes        int64
 
 	allowed                          map[string]bool
 	mu                               sync.RWMutex
@@ -60,6 +62,9 @@ func metric(name string) prometheus.Counter {
 func newResolver(db *pebble.DB, c Config, roots []*dns.DS) *resolver {
 	_ = c.sharingDefaults()
 	_ = c.policyDefaults()
+	if c.Remote.MaxTTL == 0 {
+		c.Remote.MaxTTL = 60
+	}
 	if c.Resources.ram == 0 {
 		_ = c.Resources.defaults()
 	}
@@ -83,6 +88,9 @@ func newResolver(db *pebble.DB, c Config, roots []*dns.DS) *resolver {
 }
 func key(name string, t uint16) string { return fmt.Sprintf("proof/%s/%d", strings.ToLower(name), t) }
 func (r *resolver) accept(p Proof, persist, remote bool) bool {
+	return r.acceptFrom(p, persist, remote, "")
+}
+func (r *resolver) acceptFrom(p Proof, persist, remote bool, provider string) bool {
 	k := key(p.Name, p.Type)
 	if !r.clockOK() || p.Name != strings.ToLower(p.Name) || (!r.allowed[k] && !r.cfg.dynamicName(p.Name, p.Type)) || p.Until <= time.Now().Unix() {
 		return false
@@ -130,43 +138,11 @@ func (r *resolver) accept(p Proof, persist, remote bool) bool {
 			if remote && r.shared[cold].until >= until && r.interests[k].count == 0 {
 				return false
 			}
-			if r.db.Delete(r.storageKey(cold), nil) != nil {
+			if r.deletePublic(cold) != nil {
 				return false
 			}
 			r.bytes -= int64(len(r.shared[cold].packet))
 			delete(r.shared, cold)
-		}
-	}
-	if persist {
-		if r.db.Metrics().DiskSpaceUsage()+maxProof > uint64(r.cfg.Resources.disk) {
-			return false
-		}
-		p.Chain = append([][]byte(nil), p.Chain...)
-		// Strip unrelated sections before storage and redistribution.
-		for i, packet := range p.Chain {
-			var clean dns.Msg
-			if clean.Unpack(packet) != nil {
-				return false
-			}
-			clean.MsgHdr = dns.MsgHdr{Response: true}
-			clean.Question = nil
-			clean.Ns = nil
-			clean.Extra = nil
-			p.Chain[i], err = clean.Pack()
-			if err != nil {
-				return false
-			}
-		}
-		raw, e := json.Marshal(p)
-		if e != nil || len(raw) > maxProof || r.db.Set(r.storageKey(k), raw, pebble.Sync) != nil {
-			return false
-		}
-	}
-	// Do not retain duplicate per-DO copies of a newly public verified set.
-	for _, suffix := range []string{"/true", "/false"} {
-		if prev, ok := r.private[k+suffix]; ok {
-			r.bytes -= int64(len(prev.packet))
-			delete(r.private, k+suffix)
 		}
 	}
 	source := "upstream"
@@ -175,9 +151,36 @@ func (r *resolver) accept(p Proof, persist, remote bool) bool {
 	} else if !persist {
 		source = "disk"
 	}
+	if !persist {
+		provider = r.origin(k, until).Peer
+	}
+	var providers []string
+	if provider != "" {
+		providers = []string{provider}
+	}
+	if persist {
+		if r.db.Metrics().DiskSpaceUsage()+maxProof > uint64(r.cfg.Resources.disk) {
+			return false
+		}
+		p, err = cleanProof(p)
+		if err != nil {
+			return false
+		}
+		raw, e := json.Marshal(p)
+		if e != nil || len(raw) > maxProof || r.savePublic(k, raw, provenance{source, provider, time.Now().Unix(), until}) != nil {
+			return false
+		}
+	}
+	// Do not retain duplicate per-DO copies of a newly public verified set.
+	for _, suffix := range []string{"/true", "/false", "/remote"} {
+		if prev, ok := r.private[k+suffix]; ok {
+			r.bytes -= int64(len(prev.packet))
+			delete(r.private, k+suffix)
+		}
+	}
 	r.bytes += int64(len(b) - len(r.shared[k].packet))
 	delete(r.archive, k)
-	r.shared[k] = cacheEntry{b, until, true, source}
+	r.shared[k] = cacheEntry{b, until, true, source, providers}
 	if remote {
 		r.imports.Inc()
 		r.importCount.Add(1)
@@ -371,13 +374,16 @@ func (r *resolver) answer(ctx context.Context, q *dns.Msg) (out *dns.Msg) {
 	if entry.until <= now {
 		entry = r.private[priv]
 	}
+	if entry.until <= now {
+		entry = r.private[k+"/remote"]
+	}
 	r.mu.Unlock()
 	cached = entry.until > now
 	if cached {
 		r.hits.Inc()
 		source = "cache"
-		if entry.source == "p2p" {
-			source = "p2p"
+		if entry.source == "p2p" || strings.HasPrefix(entry.source, "remote-") {
+			source = entry.source
 		}
 	} else {
 		v, err, _ := r.group.Do(priv, func() (any, error) {
@@ -394,7 +400,9 @@ func (r *resolver) answer(ctx context.Context, q *dns.Msg) (out *dns.Msg) {
 		}
 		entry = v.(cacheEntry)
 		source = entry.source
-		if source == "upstream" || source == "local" {
+		if strings.HasPrefix(source, "remote-") {
+			r.putPrivate(k+"/remote", entry)
+		} else if source == "upstream" || source == "local" {
 			r.putPrivate(priv, entry)
 		}
 	}
@@ -431,7 +439,7 @@ func (r *resolver) answer(ctx context.Context, q *dns.Msg) (out *dns.Msg) {
 	}
 	if entry.until > 0 {
 		remaining := entry.until - time.Now().Unix()
-		if remaining < 0 || remaining == 0 && (cached || stale || entry.shared || source == "trusted") {
+		if remaining < 0 || remaining == 0 && (cached || stale || entry.shared || source == "trusted" || strings.HasPrefix(source, "remote-")) {
 			return fail(dns.RcodeServerFailure)
 		}
 		for _, rr := range m.Answer {
@@ -472,4 +480,25 @@ func (r *resolver) ServeDNS(w dns.ResponseWriter, q *dns.Msg) {
 		m.Truncate(size)
 	}
 	_ = w.WriteMsg(m)
+}
+
+func cleanProof(p Proof) (Proof, error) {
+	var err error
+	p.Chain = append([][]byte(nil), p.Chain...)
+	// Strip unrelated sections before storage and redistribution.
+	for i, packet := range p.Chain {
+		var clean dns.Msg
+		if clean.Unpack(packet) != nil {
+			return Proof{}, invalid
+		}
+		clean.MsgHdr = dns.MsgHdr{Response: true}
+		clean.Question = nil
+		clean.Ns = nil
+		clean.Extra = nil
+		p.Chain[i], err = clean.Pack()
+		if err != nil {
+			return Proof{}, invalid
+		}
+	}
+	return p, nil
 }

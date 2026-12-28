@@ -47,7 +47,7 @@ func (r *resolver) expire(now int64) {
 	for k, until := range r.archive {
 		if !r.withinWindow(until, now) {
 			delete(r.archive, k)
-			_ = r.db.Delete(r.storageKey(k), nil)
+			_ = r.deletePublic(k)
 		}
 	}
 	for k, e := range r.shared {
@@ -57,7 +57,7 @@ func (r *resolver) expire(now int64) {
 		delete(r.shared, k)
 		r.bytes -= int64(len(e.packet))
 		if p, ok := r.stored(k); !ok || p.Until != e.until || !r.retain(k, p, now) {
-			_ = r.db.Delete(r.storageKey(k), nil)
+			_ = r.deletePublic(k)
 		}
 	}
 }
@@ -78,7 +78,7 @@ func (r *resolver) revalidate(p Proof, now time.Time, source string) cacheEntry 
 	if err != nil {
 		return cacheEntry{}
 	}
-	return cacheEntry{b, until, false, source}
+	return cacheEntry{b, until, false, source, nil}
 }
 
 func (r *resolver) expired(ctx context.Context, n string, t uint16) cacheEntry {
@@ -162,18 +162,7 @@ func (m *mesh) remoteStale(parent context.Context, n string, t uint16) cacheEntr
 		if e != nil || id == m.h.ID() {
 			continue
 		}
-		p := peer.AddrInfo{ID: id}
-		m.lock.Lock()
-		if v, ok := m.known[id]; ok {
-			p = v
-		}
-		m.lock.Unlock()
-		for _, v := range m.static {
-			if v.ID == id {
-				p = v
-				break
-			}
-		}
+		p := m.pinnedRoute(id)
 		task, stop := context.WithTimeout(ctx, 500*time.Millisecond)
 		_ = m.transfer(task, p, bucket(key(n, t)), q)
 		stop()
@@ -197,6 +186,6 @@ func (r *resolver) discardExpired(n string, t uint16) {
 		delete(r.archive, k)
 		r.bytes -= int64(len(r.shared[k].packet))
 		delete(r.shared, k)
-		_ = r.db.Delete(r.storageKey(k), nil)
+		_ = r.deletePublic(k)
 	}
 }

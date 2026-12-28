@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -67,13 +68,19 @@ func requestFlush(dir string) error {
 }
 func cli() error {
 	cmd := strings.Join(os.Args[1:], " ")
+	if cmd == "cache show" || len(os.Args) >= 3 && os.Args[1] == "cache" && os.Args[2] == "show" {
+		if len(os.Args) < 4 || len(os.Args) > 5 || os.Args[1] != "cache" || os.Args[2] != "show" {
+			return fmt.Errorf("usage: seedns cache show NAME [TYPE]")
+		}
+		cmd = "cache show"
+	}
 	switch cmd {
 	case "version":
 		fmt.Println("SeeDNS", version)
 		return nil
-	case "status", "diagnostics", "doctor", "peers", "cache stats", "cache flush", "network stats":
+	case "cache show", "status", "diagnostics", "doctor", "peers", "cache stats", "cache flush", "network stats":
 	default:
-		return fmt.Errorf("usage: seedns status | diagnostics | peers | doctor | cache stats | cache flush | network stats | version")
+		return fmt.Errorf("usage: seedns status | diagnostics | peers | doctor | cache stats | cache show NAME [TYPE] | cache flush | network stats | version")
 	}
 	c, e := config()
 	if e != nil {
@@ -85,6 +92,13 @@ func cli() error {
 		return requestFlush(c.Data)
 	}
 	path := "/v1/status"
+	if cmd == "cache show" {
+		typ := "A"
+		if len(os.Args) == 5 {
+			typ = os.Args[4]
+		}
+		path = "/v1/cache?name=" + url.QueryEscape(os.Args[3]) + "&type=" + url.QueryEscape(typ)
+	}
 	if cmd == "diagnostics" {
 		path = "/v1/diagnostics"
 	}

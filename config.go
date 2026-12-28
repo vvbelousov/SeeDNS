@@ -218,6 +218,9 @@ func (c *Config) validate() error {
 		f[n] = addr
 	}
 	c.Forward = f
+	if err := c.remoteDefaults(); err != nil {
+		return err
+	}
 	seen := map[string]bool{}
 	for _, names := range [][]string{c.Catalog, c.Trust.Domains} {
 		for i, n := range names {

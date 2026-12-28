@@ -9,7 +9,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     volumes:
       - state:/data
-      - ${SEEDNS_CONFIG_FILE:-./seedns.example.yaml}:/config.yaml:ro
+      - ${SEEDNS_CONFIG_FILE:-./seedns.example.yaml}:/config.yaml:ro${SEEDNS_CONFIG_LABEL:-}
     environment:
       SEEDNS_CONFIG: /config.yaml
       SEEDNS_MODE:

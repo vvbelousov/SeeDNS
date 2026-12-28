@@ -68,7 +68,7 @@ func (s *statistics) record(start time.Time, source string, hit bool, code int) 
 		if hit {
 			v.Hits++
 		}
-		if source == "p2p" || source == "stale-peer" || source == "trusted" {
+		if source == "p2p" || source == "remote-trusted" || source == "remote-secure" || source == "stale-peer" || source == "trusted" {
 			v.P2P++
 		}
 		if code != 0 && code != 3 {
@@ -142,6 +142,7 @@ func (r *resolver) cacheStatus() map[string]any {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	material := 0
+	snapshotVotes := counts["TRUSTED"]
 	for _, entries := range []map[string]cacheEntry{r.private, r.shared} {
 		for _, e := range entries {
 			switch {
@@ -149,6 +150,8 @@ func (r *resolver) cacheStatus() map[string]any {
 				counts["STALE"]++
 			case e.source == "validation":
 				material++
+			case e.source == "remote-trusted":
+				counts["TRUSTED"]++
 			case e.shared:
 				counts["SECURE"]++
 			case e.source == "local":
@@ -158,14 +161,14 @@ func (r *resolver) cacheStatus() map[string]any {
 			}
 		}
 	}
-	return map[string]any{"emergency": map[string]any{"enabled": r.cfg.Emergency.enabled(), "active": r.emergencyReady(), "maxAgeHours": r.cfg.Emergency.Hours, "retained": len(r.archive), "peerExchange": len(r.cfg.Emergency.Peers) > 0}, "clockOK": r.clockOK(), "strategy": r.cfg.Strategy, "dynamic": dynamic, "validationPackets": material, "levels": counts, "bogusRejected": r.stats.bogus.Load(), "entries": len(r.private) + len(r.shared) + counts["TRUSTED"] - counts["STALE"] - material, "packetBytes": r.bytes, "dbBytes": r.db.Metrics().DiskSpaceUsage()}
+	return map[string]any{"emergency": map[string]any{"enabled": r.cfg.Emergency.enabled(), "active": r.emergencyReady(), "maxAgeHours": r.cfg.Emergency.Hours, "retained": len(r.archive), "peerExchange": len(r.cfg.Emergency.Peers) > 0}, "clockOK": r.clockOK(), "strategy": r.cfg.Strategy, "dynamic": dynamic, "validationPackets": material, "levels": counts, "bogusRejected": r.stats.bogus.Load(), "entries": len(r.private) + len(r.shared) + snapshotVotes - counts["STALE"] - material, "packetBytes": r.bytes, "dbBytes": r.db.Metrics().DiskSpaceUsage()}
 }
 func (r *resolver) flush() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	batch := r.db.NewBatch()
 	defer batch.Close()
-	for _, prefix := range []string{"proof", "dynamic"} {
+	for _, prefix := range []string{"proof", "dynamic", "origin"} {
 		if e := batch.DeleteRange([]byte(prefix+"/"), []byte(prefix+"0"), nil); e != nil {
 			return e
 		}

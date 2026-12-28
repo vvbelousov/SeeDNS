@@ -36,6 +36,7 @@ func (m *mesh) Trace(e *holepunch.Event) {
 	case *holepunch.StartHolePunchEvt:
 		m.punches.Add(1)
 	case *holepunch.EndHolePunchEvt:
+		m.punchesByPeer.record(e.Remote, v.Success)
 		if v.Success {
 			m.punchOK.Add(1)
 		}
@@ -60,6 +61,7 @@ func (m *mesh) monitor(ctx context.Context) {
 			switch ev := x.(type) {
 			case event.EvtLocalReachabilityChanged:
 				if m.reach.Swap(int32(ev.Reachability)) != int32(ev.Reachability) {
+					m.punchesByPeer.reset()
 					m.networkChange()
 				}
 			case event.EvtNATDeviceTypeChanged:
@@ -127,18 +129,27 @@ func (m *mesh) interval(successes int, changed bool) time.Duration {
 	if successes == 0 {
 		return 10 * time.Second
 	}
-	if changed {
-		return 15 * time.Second
-	}
+
 	r := m.resolver
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	for _, v := range r.shared {
-		if v.until < time.Now().Unix()+45 {
-			return 20 * time.Second
+	delay := time.Minute
+	if changed {
+		delay = 15 * time.Second
+	}
+	now := time.Now().Unix()
+	for k, v := range r.shared {
+		left := v.until - now
+		if left <= 0 {
+			continue
+		}
+		if !r.allowed[k] && left <= 30 {
+			delay = min(delay, time.Duration(max(2, left/3))*time.Second)
+		} else if left < 45 {
+			delay = min(delay, 20*time.Second)
 		}
 	}
-	return time.Minute
+	return delay
 }
 func (m *mesh) peers() ([]peerRecord, int, int) {
 	m.lock.Lock()
@@ -223,10 +234,18 @@ func (m *mesh) status() map[string]any {
 	}
 	netStats := map[string]any{"reachability": network.Reachability(m.reach.Load()).String(), "direct": direct, "relayed": relayed, "relayAddresses": circuits, "relayEnabled": m.config.Relay && m.config.Mode == "public", "holePunches": m.punches.Load(), "holePunchSuccess": m.punchOK.Load(), "sent": bw.TotalOut, "received": bw.TotalIn, "uploadBps": bw.RateOut, "downloadBps": bw.RateIn, "attempts": m.attempts.Load(), "failures": m.failures.Load(), "firstSnapshotMs": delay(first), "firstImportMs": delay(imported)}
 	m.connectivityStatus(netStats, addrs, meshUp)
-	return map[string]any{"version": version, "state": state, "uptime": int64(time.Since(m.started).Seconds()), "imports": r.importCount.Load(), "mode": m.config.Mode, "id": m.h.ID().String(), "addresses": addrs, "routing": m.router.RoutingTable().Size(), "neighbors": known, "topicPeers": len(m.topic.ListPeers()), "lastSnapshot": last, "verified": verified, "catalog": len(r.allowed), "dns": m.config.DNS, "lan": m.config.LAN, "peers": peers, "network": netStats, "upstreams": up, "cache": r.cacheStatus(), "statistics": r.stats.summary(), "resources": m.config.Resources}
+	return map[string]any{"remote": m.remote.status(), "version": version, "state": state, "uptime": int64(time.Since(m.started).Seconds()), "imports": r.importCount.Load(), "mode": m.config.Mode, "id": m.h.ID().String(), "addresses": addrs, "routing": m.router.RoutingTable().Size(), "neighbors": known, "topicPeers": len(m.topic.ListPeers()), "lastSnapshot": last, "verified": verified, "catalog": len(r.allowed), "dns": m.config.DNS, "lan": m.config.LAN, "peers": peers, "network": netStats, "upstreams": up, "cache": r.cacheStatus(), "statistics": r.stats.summary(), "resources": m.config.Resources}
 }
 func (m *mesh) metrics(reg *prometheus.Registry) {
 	for name, counter := range map[string]*atomic.Uint64{
+		"remote_requests":       &m.remote.asked,
+		"remote_served":         &m.remote.served,
+		"remote_rejected":       &m.remote.rejected,
+		"remote_secure":         &m.remote.verified,
+		"remote_trusted":        &m.remote.trusted,
+		"remote_misses":         &m.remote.misses,
+		"hole_punch_skipped":    &m.punchesByPeer.skipped,
+		"dht_announce_failures": &m.links.announceErrors,
 		"diversity_rejections":  &m.links.diversityRejected,
 		"reservations_accepted": &m.links.relayPool.tracker.accepted,
 		"reservation_errors":    &m.links.relayPool.tracker.rejected,

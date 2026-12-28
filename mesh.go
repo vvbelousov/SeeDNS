@@ -65,6 +65,9 @@ func (g gate) InterceptSecured(_ network.Direction, id peer.ID, _ network.ConnMu
 func (g gate) InterceptUpgraded(network.Conn) (bool, control.DisconnectReason) { return true, 0 }
 
 type mesh struct {
+	punchesByPeer                        punchControl
+	roomAds, relayAds, bucketAds         announcementState
+	remote                               remoteState
 	links                                connectivity
 	rediscover                           chan struct{}
 	routes                               routes
@@ -160,7 +163,7 @@ func startMesh(parent context.Context, c Config, r *resolver) (*mesh, error) {
 	m.rediscover = make(chan struct{}, 1)
 	opts := []libp2p.Option{libp2p.Identity(m.priv), libp2p.ListenAddrStrings(c.Listen...), libp2p.ConnectionGater(g), libp2p.DisableMetrics(), libp2p.SwarmOpts(swarm.WithDialRanker(dialSchedule)), libp2p.BandwidthReporter(m.bandwidth)}
 	if !g.private && !g.lab {
-		opts = append(opts, libp2p.EnableHolePunching(holepunch.WithTracer(m)), libp2p.EnableAutoRelayWithPeerSource(m.links.relayPool.source, m.links.relayPool.options()...))
+		opts = append(opts, libp2p.EnableHolePunching(holepunch.WithTracer(m), holepunch.WithAddrFilter(&m.punchesByPeer), holepunch.DirectDialTimeout(5*time.Second)), libp2p.EnableAutoRelayWithPeerSource(m.links.relayPool.source, m.links.relayPool.options()...))
 		if c.Relay {
 			opts = append(opts, libp2p.EnableRelayService(), libp2p.EnableNATService(), libp2p.AutoNATServiceRateLimit(30, 3, time.Minute))
 		}
@@ -197,6 +200,7 @@ func startMesh(parent context.Context, c Config, r *resolver) (*mesh, error) {
 		return nil, err
 	}
 	m.restoreRoutes()
+	m.initRemote()
 	if !g.private {
 		m.h.SetStreamHandler(pexID, m.servePeers)
 	}
@@ -232,48 +236,7 @@ func startMesh(parent context.Context, c Config, r *resolver) (*mesh, error) {
 	})
 	if !g.private {
 		m.run(func() { m.discover(ctx) })
-		m.run(func() {
-			for ctx.Err() == nil {
-				// Publishing before Kademlia has a route immediately fails on
-				// cold starts. Wait for the first route rather than a full retry.
-				if m.router.RoutingTable().Size() == 0 {
-					select {
-					case <-ctx.Done():
-						return
-					case <-time.After(time.Second):
-						continue
-					}
-				}
-				prior := m.advertisement()
-				delay := 15 * time.Second
-				if _, e := m.disc.Advertise(ctx, room); e == nil {
-					m.links.announcements.Add(1)
-					delay = 2 * time.Hour
-				} else {
-					m.links.announceErrors.Add(1)
-				}
-				if c.Relay && network.Reachability(m.reach.Load()) == network.ReachabilityPublic {
-					if _, err := m.disc.Advertise(ctx, room+".relay"); err != nil {
-						m.links.announceErrors.Add(1)
-						delay = time.Minute
-					}
-				}
-				// Re-announce when AutoRelay obtains a reservation, rather than
-				// leaving stale provider addresses until the next regular refresh.
-				deadline := time.Now().Add(delay)
-				generation := m.links.changes.Load()
-				for time.Now().Before(deadline) {
-					select {
-					case <-ctx.Done():
-						return
-					case <-time.After(min(10*time.Second, time.Until(deadline))):
-					}
-					if prior != m.advertisement() || generation != m.links.changes.Load() {
-						break
-					}
-				}
-			}
-		})
+		m.run(func() { m.advertiseLoop(ctx) })
 	}
 	ok = true
 	return m, nil
@@ -337,7 +300,7 @@ func (m *mesh) discover(ctx context.Context) {
 			}
 			cancel()
 		}
-		pause := 45 * time.Second
+		pause := 2 * time.Minute
 		m.lock.Lock()
 		if cold || time.Since(m.lastPull) > 150*time.Second {
 			pause = 12 * time.Second
@@ -482,7 +445,7 @@ func (m *mesh) transfer(parent context.Context, p peer.AddrInfo, group byte, sta
 			if json.Unmarshal(b, &a) == nil {
 				m.resolver.trust.observe(p.ID, a)
 			}
-		} else if m.resolver.accept(item, true, true) {
+		} else if m.resolver.acceptFrom(item, true, true, p.ID.String()) {
 			accepted++
 		}
 	}
@@ -490,7 +453,10 @@ func (m *mesh) transfer(parent context.Context, p peer.AddrInfo, group byte, sta
 	return nil
 }
 func (m *mesh) advertisement() string {
-	a := m.addresses()
+	var a []string
+	for _, addr := range filterRoutes(m.h.Addrs(), m.config.lab) {
+		a = append(a, addr.String())
+	}
 	sort.Strings(a)
 	return network.Reachability(m.reach.Load()).String() + strings.Join(a, ",")
 }
@@ -524,4 +490,8 @@ func decodeEntries(raw []byte) ([]json.RawMessage, bool) {
 	}
 	tok, err = d.Token()
 	return out, err == nil && tok == json.Delim(']') && len(bytes.TrimSpace(raw[d.InputOffset():])) == 0
+}
+
+func (m *mesh) relayPublic() bool {
+	return m.config.Relay && network.Reachability(m.reach.Load()) == network.ReachabilityPublic
 }

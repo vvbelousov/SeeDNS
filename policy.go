@@ -94,7 +94,12 @@ func (r *resolver) resolve(ctx context.Context, n string, t uint16, do bool) (ca
 		}
 	}
 	// Preserve a fallback budget even with a long list of slow providers.
-	upstreamCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	budget := 6 * time.Second
+	remote := r.remoteLookup != nil && r.cfg.remoteName(n, t)
+	if remote {
+		budget = 3 * time.Second
+	}
+	upstreamCtx, cancel := context.WithTimeout(ctx, budget)
 	v, err := r.fetch(upstreamCtx, n, t, do)
 	cancel()
 	if err == nil {
@@ -113,6 +118,14 @@ func (r *resolver) resolve(ctx context.Context, n string, t uint16, do bool) (ca
 	}
 	if v := r.trust.lookup(key(n, t)); v.until > time.Now().Unix() {
 		return v, nil
+	}
+	if remote {
+		if v := r.remoteLookup(ctx, n, t); v.until > time.Now().Unix() {
+			if v.shared {
+				r.discardExpired(n, t)
+			}
+			return v, nil
+		}
 	}
 	if r.emergencyReady() && (t == dns.TypeA || t == dns.TypeAAAA) {
 		if v := r.expired(ctx, n, t); v.until > time.Now().Unix() {

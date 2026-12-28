@@ -51,7 +51,8 @@ func (m *mesh) startExchange(ctx context.Context) {
 // outlive the records. The receiving peer independently verifies every reply.
 func (m *mesh) provide(ctx context.Context) {
 	var next [bucketCount]time.Time
-	var generation uint64
+	var prior string
+	cursor := 0
 	tick := time.NewTicker(10 * time.Second)
 	defer tick.Stop()
 	for {
@@ -59,12 +60,12 @@ func (m *mesh) provide(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-tick.C:
-			if m.router.RoutingTable().Size() == 0 {
+			if !m.readyToAnnounce() {
 				continue
 			}
-			if curr := m.links.changes.Load(); curr != generation {
+			if curr := m.advertisement(); curr != prior {
 				// Re-advertise active groups gradually when relay paths or WAN addresses change.
-				generation = curr
+				prior = curr
 				next = [bucketCount]time.Time{}
 			}
 			var ready [bucketCount]bool
@@ -83,18 +84,14 @@ func (m *mesh) provide(ctx context.Context) {
 				}
 			}
 			r.trust.Unlock()
-			for b, ok := range ready {
-				if !ok || now.Before(next[b]) {
+			for i := range bucketCount {
+				b := (cursor + i) % bucketCount
+				if !ready[b] || now.Before(next[b]) {
 					continue
 				}
-				next[b] = now.Add(time.Minute)
-				task, cancel := context.WithTimeout(ctx, 8*time.Second)
-				_, err := m.disc.Advertise(task, namespace(byte(b)))
-				cancel()
-				if err == nil {
-					next[b] = now.Add(2 * time.Hour)
-					r.exchange.announcements.Add(1)
-				}
+				delay := m.announce(ctx, namespace(byte(b)), &m.bucketAds)
+				next[b] = time.Now().Add(delay)
+				cursor = (b + 1) % bucketCount
 				break
 			}
 		}
@@ -130,6 +127,12 @@ func (m *mesh) lookup(parent context.Context, n string, t uint16) cacheEntry {
 	budget := 200 * time.Millisecond
 	if offline {
 		budget = 2500 * time.Millisecond
+		r.mu.RLock()
+		retained := r.archive[k] > 0 || r.shared[k].until > 0
+		r.mu.RUnlock()
+		if retained && r.emergencyReady() || r.remoteLookup != nil && r.cfg.remoteName(n, t) {
+			budget = 350 * time.Millisecond
+		}
 	}
 	ctx, cancel := context.WithTimeout(parent, budget)
 	defer cancel()
@@ -223,7 +226,13 @@ func (m *mesh) findBucket(parent context.Context, b byte, k, n string, t uint16,
 		launch(p)
 	}
 	var found <-chan peer.AddrInfo
-	if m.config.Mode == "public" && m.router.RoutingTable().Size() > 0 && m.routes.searches.Allow() {
+	// Do not launch an expensive DHT walk for each short-lived cache retry
+	// when a connected peer is available and the fallback budget is small.
+	short := false
+	if until, ok := ctx.Deadline(); ok {
+		short = running > 0 && time.Until(until) <= 350*time.Millisecond
+	}
+	if !short && m.config.Mode == "public" && m.router.RoutingTable().Size() > 0 && m.routes.searches.Allow() {
 		m.resolver.exchange.searches.Add(1)
 		found, _ = m.disc.FindPeers(ctx, namespace(b), discovery.Limit(8))
 	}

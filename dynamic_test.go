@@ -168,8 +168,8 @@ func TestDHTGroupLookup(t *testing.T) {
 	// Only announce the group to the shared router. The client never receives
 	// the source address from the test or a list of domain names.
 	b := bucket(key(p.Name, p.Type))
-	if _, e := src.disc.Advertise(ctx, namespace(b)); e != nil {
-		t.Fatal(e)
+	if src.announce(ctx, namespace(b), &src.bucketAds) != 2*time.Hour || src.resolver.exchange.announcements.Load() != 1 {
+		t.Fatal(src.bucketAds.report())
 	}
 	if r.importCount.Load() != 0 {
 		t.Fatal("preloaded")

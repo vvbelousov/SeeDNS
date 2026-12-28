@@ -43,6 +43,10 @@ func (m *mesh) connectivityStatus(n map[string]any, addrs []string, recent bool)
 	n["changes"], n["discoveries"] = l.changes.Load(), l.discoveries.Load()
 	n["bootstrapRetries"], n["announcements"], n["announceErrors"] = l.bootstrap.Load(), l.announcements.Load(), l.announceErrors.Load()
 	n["diversityRejected"] = l.diversityRejected.Load()
+	n["holePunchSkipped"] = m.punchesByPeer.skipped.Load()
+	n["rendezvous"] = m.roomAds.report()
+	n["bucketAds"] = m.bucketAds.report()
+	n["relayAds"] = m.relayAds.report()
 	n["routeSaveErrors"] = l.storeErrors.Load()
 	m.lock.Lock()
 	waiting, proven := 0, 0
@@ -108,7 +112,13 @@ func diagnostics(v map[string]any) map[string]any {
 	}
 	report := pick(v, "version", "mode", "state", "uptime", "routing", "topicPeers", "neighbors", "imports", "verified", "catalog")
 	nw, _ := v["network"].(map[string]any)
-	report["network"] = pick(nw, "stage", "reachability", "natTCP", "natUDP", "relayState", "direct", "relayed", "relayEnabled", "relayReservations", "relayCandidates", "relayOffers", "reservationsAccepted", "reservationErrors", "holePunches", "holePunchSuccess", "attempts", "failures", "lastFailure", "failureAgoSeconds", "backoff", "firstSnapshotMs", "firstImportMs", "pexLearned", "pexExchanges", "proven", "restored", "reconnects", "changes", "discoveries", "bootstrapRetries", "announcements", "announceErrors", "diversityRejected", "routeSaveErrors")
+	report["network"] = pick(nw, "stage", "reachability", "natTCP", "natUDP", "relayState", "direct", "relayed", "relayEnabled", "relayReservations", "relayCandidates", "relayOffers", "reservationsAccepted", "reservationErrors", "holePunches", "holePunchSuccess", "attempts", "failures", "lastFailure", "failureAgoSeconds", "backoff", "firstSnapshotMs", "firstImportMs", "pexLearned", "pexExchanges", "proven", "restored", "reconnects", "changes", "discoveries", "bootstrapRetries", "announcements", "announceErrors", "holePunchSkipped", "diversityRejected", "routeSaveErrors")
+	for _, key := range []string{"rendezvous", "bucketAds", "relayAds"} {
+		ad, _ := nw[key].(map[string]any)
+		report["network"].(map[string]any)[key] = pick(ad, "lastError", "consecutiveFailures", "retryInSeconds")
+	}
+	remote, _ := v["remote"].(map[string]any)
+	report["remote"] = pick(remote, "providers", "clients", "asked", "served", "trusted", "verified", "misses", "rejected")
 	c, _ := v["cache"].(map[string]any)
 	emergency, _ := c["emergency"].(map[string]any)
 	report["emergency"] = pick(emergency, "enabled", "active", "peerExchange", "retained", "maxAgeHours")

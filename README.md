@@ -6,7 +6,7 @@
 
 SeeDNS is an early Go implementation of a cooperative DNS cache. One executable, one container. It uses standard domain names. Start without an account, a list of trusted certificates or a hosted SeeDNS coordinator.
 
-**0.5.0 preview** learns new DNSSEC records from the mesh and can publish popular names with explicit opt-in. The default catalog requests ten A/AAAA sets from five zones. Local DNS can look up arbitrary names through encrypted upstreams. Coverage varies with signatures, TTLs and available peers. This is experimental software.
+**0.6.0 preview** learns new DNSSEC records from the mesh and can publish popular names with explicit opt-in. The default catalog requests ten A/AAAA sets from five zones. Local DNS can look up arbitrary names through encrypted upstreams. Coverage varies with signatures, TTLs and available peers. This is experimental software.
 
 ## Run on Linux
 
@@ -35,6 +35,49 @@ Use one method at a time. Host networking keeps the local DNS and dashboard on l
 | 127.0.0.1:53053 UDP/TCP | Local DNS |
 | 0.0.0.0:53054 UDP/TCP | QUIC v1 and TCP libp2p, no DNS recursion |
 | 127.0.0.1:53057 | [Dashboard](http://127.0.0.1:53057/), /healthz, /v1/status, /metrics |
+
+## Upgrading from 0.5 to 0.6 and testing on two hosts
+
+Keep the existing volume, Compose project name and YAML. Ordinary replication works with 0.5. Both ends need 0.6 for remote resolution. Remove `remote_resolution` before downgrading. Older records can report an unknown origin until refreshed.
+
+Remote resolution is off by default. A node with working DoH can answer an authorized client's cache miss without a manual warmup or popular sharing. Run `curl -fsS http://127.0.0.1:53057/v1/status | jq -r .id` on each host and verify IDs out of band. A route through discovery or `peers` is required. Private mode requires reciprocal addresses in `peers`.
+
+Add the block to your active YAML. To use a separate file, copy the example to `seedns.yaml` and set `SEEDNS_CONFIG_FILE=./seedns.yaml` in `.env`. On SELinux, set `SEEDNS_CONFIG_LABEL=,Z` there if a dedicated configuration file needs private relabeling. Use `,z` for a configuration shared across containers.
+
+**Provider with working DoH** accepts questions only from the client below.
+
+```yaml
+remote_resolution:
+  clients: ["CLIENT_PEER_ID"]
+  domains: [vk.com, ya.ru, akamai.com]
+```
+
+**Client** runs with `SEEDNS_DOH=off` for this test. Replace both placeholder IDs.
+
+```yaml
+remote_resolution:
+  providers: ["PROVIDER_PEER_ID"]
+  domains: [vk.com, ya.ru, akamai.com]
+  unsigned_threshold: 1
+  max_ttl: 60
+```
+
+Every provider learns your ID, exact name, type and timing. Empty `domains` permits all eligible public names. Entries match exact names only. Define private zones and exclusions on both sides. A and AAAA are supported. The default `unsigned_threshold: 0` requires DNSSEC. A value of 1 requires exactly one provider and explicit names. That operator can substitute unsigned addresses, including by stripping signatures. For independent operators use a threshold of two or more matching IP sets. GeoDNS can prevent agreement. Unsigned CNAME chains are unsupported.
+
+Update the code on both machines. Run `docker compose up -d --build --force-recreate` on the provider. On the client use the same Compose project name as before.
+
+```sh
+SEEDNS_DOH=off docker compose up -d --build --force-recreate
+curl -fsS http://127.0.0.1:53057/v1/status | jq '{version,state,peers,remote}'
+dig @127.0.0.1 -p 53053 vk.com A +dnssec +time=8 +tries=1
+docker compose exec seedns /seedns cache show vk.com A
+```
+
+Look for `source: remote-trusted` and the expected provider ID in `providers`. Independent proof validation gives `remote-secure`. Check `remote.served` on the provider. Results are private to RAM, capped by the remaining TTL and `max_ttl` of 1–300 seconds. A fresh local or group answer can satisfy a request first. The `imports` counter tracks regular replication.
+
+Inspect a replicated record with `docker compose exec seedns /seedns cache show akamai.com A` or `curl -fsS 'http://127.0.0.1:53057/v1/cache?name=akamai.com&type=A'`. This reads one key without issuing a DNS query. For public records `origin.peer` identifies the authenticated last hop of the accepted version through emergency retention. Earlier suppliers are unknown. Append `&do=false` for private upstream entries fetched without DO.
+
+Offline group searches have a 350 ms budget when a retained emergency candidate or eligible provider exists. The overall DNS deadline is seven seconds. Short-lived verified sets with recent demand can refresh for 30 seconds after expiry while retained. Inspect `network.rendezvous`, `bucketAds` and `relayAds` for DHT results. Three unsuccessful hole punches for a peer trigger a cooldown while relay service remains available.
 
 ## Upgrading from 0.4 to 0.5
 
@@ -90,7 +133,7 @@ The catalog now pins names for recurring warmup. With `catalog: []` a new node c
 | popular | Additionally contribute eligible, frequently requested A/AAAA records |
 | off | Retain static catalog exchange only. Disable dynamic imports and group lookup |
 
-During peer fallback the node asks neighbors for a group of records. Public nodes can also discover providers of that group via Kademlia. The peer search budget is 200 ms with upstreams or 2.5 seconds without them. Group requests are coalesced and rate limited. Provider advertisements can outlive the DNS answers. Without an eligible answer the request ends in SERVFAIL.
+During peer fallback the node asks neighbors for a group of records. Public nodes can also discover providers of that group via Kademlia. The peer search budget is 200 ms with upstreams or up to 2.5 seconds without them, subject to the 0.6 exceptions above. Group requests are coalesced and rate limited. Provider advertisements can outlive the DNS answers. Without an eligible answer the request ends in SERVFAIL.
 
 ### Try a new name across three hosts
 
@@ -103,7 +146,7 @@ sleep 6
 docker compose exec seedns /seedns cache stats
 ```
 
-Use a direct signed answer outside the current shared cache. Check for AD and an increase in `dynamic.promotions`. By default `min_hits: 3` counts requests for a name and type over a ten-minute window, including cache hits. One client can reach this threshold. Every five seconds the node processes a bounded batch of candidates. Only registrable public domains and their www hosts qualify. All links in a contributed alias chain must meet that rule. Recently popular dynamic sets can refresh with at most 30 seconds remaining. Only the emergency policy above permits stale answers.
+Use a direct signed answer outside the current shared cache. Check for AD and an increase in `dynamic.promotions`. By default `min_hits: 3` counts requests for a name and type over a ten-minute window, including cache hits. One client can reach this threshold. Every two seconds the node processes a bounded batch of candidates. Only registrable public domains and their www hosts qualify. All links in a contributed alias chain must meet that rule. Recently popular dynamic sets can refresh with at most 30 seconds remaining. Only the emergency policy above permits stale answers.
 
 On a second host with a fresh volume, run the following. A third node can bootstrap from either host. Peers need direct or relayed connectivity.
 

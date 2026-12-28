@@ -33,7 +33,7 @@ func (r *resolver) material(ctx context.Context, n string, t uint16) ([]byte, er
 				for _, rr := range m.Answer {
 					ttl = min(ttl, rr.Header().Ttl)
 				}
-				r.putPrivate(k, cacheEntry{raw, time.Now().Unix() + int64(ttl), false, "validation"})
+				r.putPrivate(k, cacheEntry{raw, time.Now().Unix() + int64(ttl), false, "validation", nil})
 			}
 		}
 		return raw, e
@@ -47,6 +47,9 @@ func (r *resolver) material(ctx context.Context, n string, t uint16) ([]byte, er
 // Follow only complete, exact, individually signed links. Never query a
 // CNAME target obtained from a peer, including during offline assembly.
 func (r *resolver) verifiedAnswer(ctx context.Context, n string, t uint16, m *dns.Msg) (cacheEntry, error) {
+	return r.buildAnswer(ctx, n, t, m, nil)
+}
+func (r *resolver) buildAnswer(ctx context.Context, n string, t uint16, m *dns.Msg, export *[]Proof) (cacheEntry, error) {
 	if m == nil || len(m.Answer) > 128 {
 		return cacheEntry{}, invalid
 	}
@@ -57,7 +60,7 @@ func (r *resolver) verifiedAnswer(ctx context.Context, n string, t uint16, m *dn
 	expiry := time.Now().Unix() + 3600
 	seen := map[string]bool{}
 	for i := 0; i < 9; i++ {
-		if seen[n] || r.cfg.local(n) != "" {
+		if seen[n] || r.cfg.local(n) != "" || export != nil && !r.cfg.publicName(n) {
 			return cacheEntry{}, invalid
 		}
 		seen[n] = true
@@ -98,6 +101,9 @@ func (r *resolver) verifiedAnswer(ctx context.Context, n string, t uint16, m *dn
 			if name == n && kind == typ {
 				return b, nil
 			}
+			if export != nil && r.cfg.excluded(name) {
+				return nil, invalid
+			}
 			return r.material(ctx, name, kind)
 		}
 		proof, e := makeProof(ctx, n, typ, get)
@@ -114,10 +120,12 @@ func (r *resolver) verifiedAnswer(ctx context.Context, n string, t uint16, m *dn
 		expiry = min(expiry, until)
 		if typ == t {
 			packet, e := out.Pack()
-			if e == nil {
+			if export != nil {
+				*export = proofs
+			} else if e == nil {
 				r.stage(original, candidate{proofs: proofs, until: expiry})
 			}
-			return cacheEntry{packet, expiry, true, "upstream"}, e
+			return cacheEntry{packet, expiry, true, "upstream", nil}, e
 		}
 		if len(answer.Answer) != 2 {
 			return cacheEntry{}, invalid
@@ -143,6 +151,7 @@ func (r *resolver) alias(n string, t uint16, now int64) cacheEntry {
 	out.Response = true
 	until := now + 3600
 	source := "disk"
+	var providers []string
 	seen := map[string]bool{}
 	for i := 0; i < 9; i++ {
 		if seen[n] {
@@ -160,6 +169,7 @@ func (r *resolver) alias(n string, t uint16, now int64) cacheEntry {
 		}
 		out.Answer = append(out.Answer, m.Answer...)
 		until = min(until, entry.until)
+		providers = append(providers, entry.providers...)
 		if entry.source == "p2p" {
 			source = "p2p"
 		}
@@ -168,7 +178,7 @@ func (r *resolver) alias(n string, t uint16, now int64) cacheEntry {
 			if err != nil || len(b) > 65535 {
 				return cacheEntry{}
 			}
-			return cacheEntry{b, until, true, source}
+			return cacheEntry{b, until, true, source, providers}
 		}
 		target, ok := aliasTarget(&m)
 		if !ok {

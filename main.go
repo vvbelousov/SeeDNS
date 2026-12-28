@@ -24,12 +24,13 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const version = "0.5.0"
+const version = "0.6.0"
 
 //go:embed index.html
 var page []byte
 
 type Config struct {
+	Remote    RemoteConfig      `yaml:"remote_resolution"`
 	WSS       WSS               `yaml:"wss"`
 	Strategy  string            `yaml:"strategy"`
 	Emergency Emergency         `yaml:"emergency"`
@@ -96,6 +97,7 @@ func (m *mesh) dashboard() http.Handler {
 	m.metrics(reg)
 	mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
+	mux.HandleFunc("GET /v1/cache", r.inspectHandler)
 	mux.HandleFunc("GET /v1/diagnostics", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(diagnostics(m.status()))

@@ -35,6 +35,7 @@ footer{padding:20px 4px;font-size:13px}a{color:#19564a}footer span{margin-right:
 <div class="detail"><div class="row"><h2>Connectivity</h2><small id="phase"></small><a style="margin-left:auto" download="seedns-diagnostics.json" href="/v1/diagnostics">Download diagnostics ↓</a></div>
 <p id="advice"></p><div class="paths"><dl id="reach"></dl><dl id="relay"></dl><dl id="recovery"></dl></div></div>
 <div class="detail" style="margin-top:15px"><div class="row"><h2>SeeDNS peers</h2><small id="summary"></small></div><div class="scroll"><table><thead><tr><th>Peer ID</th><th>Transport</th><th>Connection</th><th>RTT</th><th>Received</th><th>Sent</th><th>Imports</th><th>Last exchange</th></tr></thead><tbody id="peers"></tbody></table></div></div>
+<section><article><h2>Remote resolution</h2><dl id="remote"></dl></article><article><h2>DHT announcements</h2><dl id="ads"></dl></article></section>
 <section><article><h2>Resolution policy</h2><dl id="policy"></dl></article><article><h2>Emergency cache</h2><dl id="emergency"></dl></article></section>
 <section><article><h2>Dynamic cache</h2><dl id="dynamic"></dl></article><article><h2>Discovery</h2><dl id="buckets"></dl></article></section>
 <section><article><h2>Resolver</h2><dl id="resolver"></dl></article><article><h2>Peer network</h2><dl id="network"></dl></article></section>
@@ -96,6 +97,10 @@ async function refresh(){
  details('dynamic',{'Sharing':d.mode,'Fresh / capacity':d.active+' / '+d.limit,'Local promotions':d.promotions,'Early refreshes':d.refreshes})
  details('buckets',{'Group lookups':d.lookups,'Peer hits':d.hits,'DHT searches':d.dhtSearches,'Announcements':d.advertisements})
  const em=c.emergency
+ const remote=n.remote
+ details('remote',{'Providers / clients':remote.providers+' / '+remote.clients,'Requests / misses':remote.asked+' / '+remote.misses,'DNSSEC / trusted':remote.verified+' / '+remote.trusted,'Served / rejected':remote.served+' / '+remote.rejected})
+ const adState=a=>a.lastError?a.lastError+' · '+a.consecutiveFailures+' failures':a.lastSuccess.startsWith('0001')?'No announcement':stamp(a.lastSuccess)
+ details('ads',{'Discovery':adState(t.rendezvous),'Record groups':adState(t.bucketAds),'Relay offers':adState(t.relayAds),'Hole punches skipped':t.holePunchSkipped})
  details('policy',{'Strategy':c.strategy,'Clock monitor':c.clockOK?'No jump detected':'Check clock and restart','Routes rejected by diversity limits':t.diversityRejected})
  details('emergency',{'Status':!em.enabled?'Disabled':em.active?'Active':'Standby','Max age':em.maxAgeHours+' h','Retained sets':em.retained,'Local / peer answers':(s.sources.stale||0)+' / '+(s.sources['stale-peer']||0),'Pinned peer exchange':em.peerExchange?'On':'Off'})
  if(!c.clockOK)put('caption','Clock jump detected. Public DNS suspended. Check system time and restart SeeDNS.')

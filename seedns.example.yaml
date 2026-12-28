@@ -77,3 +77,13 @@ bootstrap:
 #   certificate: /tls/fullchain.pem
 #   key: /tls/server.key
 # To dial, append /dns4/node.example.org/tcp/53055/tls/ws/p2p/PEER_ID to peers.
+
+# Optional private fallback for A/AAAA. Disabled unless explicitly configured.
+# The other endpoint must opt in too. Use Peer IDs verified out of band.
+# Empty domains permits any eligible public host. Each provider sees exact names.
+# remote_resolution:
+#   providers: [REPLACE_WITH_PROVIDER_ID]  # receiver side
+#   clients: []                            # provider side lists allowed clients
+#   domains: [vk.com, ya.ru]               # exact names, no implicit subdomains
+#   unsigned_threshold: 0                  # DNSSEC only. 1 trusts one explicit provider for listed names
+#   max_ttl: 60                            # seconds, 1..300

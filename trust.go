@@ -95,6 +95,7 @@ func (t *trustCache) lookup(k string) cacheEntry {
 	}
 	for region := 0; region < max(1, len(t.cfg.Trust.Regions)); region++ {
 		groups := map[string][]attestation{}
+		voters := map[string][]string{}
 		now := time.Now().Unix()
 		for id, a := range t.votes[k] {
 			if t.region[id] != region {
@@ -106,9 +107,10 @@ func (t *trustCache) lookup(k string) cacheEntry {
 			}
 			s := strings.Join(a.IPs, ",")
 			groups[s] = append(groups[s], a)
+			voters[s] = append(voters[s], id.String())
 		}
 		var result cacheEntry
-		for _, group := range groups {
+		for ips, group := range groups {
 			if len(group) < t.threshold {
 				continue
 			}
@@ -133,7 +135,8 @@ func (t *trustCache) lookup(k string) cacheEntry {
 			}
 			b, e := m.Pack()
 			if e == nil {
-				result = cacheEntry{b, until, false, "trusted"}
+				sort.Strings(voters[ips])
+				result = cacheEntry{b, until, false, "trusted", voters[ips]}
 			}
 		}
 		if result.until > 0 {

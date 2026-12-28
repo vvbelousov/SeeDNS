@@ -110,6 +110,7 @@ func (r *resolver) restoreDynamic() {
 		var p Proof
 		if len(it.Value()) > maxProof || json.Unmarshal(it.Value(), &p) != nil || string(it.Key()) != "dynamic/"+key(p.Name, p.Type) || r.allowed[key(p.Name, p.Type)] || !r.retain(key(p.Name, p.Type), p, time.Now().Unix()) && !r.accept(p, false, false) {
 			_ = r.db.Delete(it.Key(), nil)
+			_ = r.db.Delete(append([]byte("origin/"), it.Key()...), nil)
 		}
 	}
 }
@@ -183,7 +184,7 @@ func (r *resolver) maintain(ctx context.Context) bool {
 		if ok && len(promote) < 16 {
 			promote = append(promote, v)
 			delete(r.pending, k)
-			x.retry = now + 10
+			x.retry = now + min(10, max(2, (v.until-now)/3))
 			r.interests[k] = x
 			continue
 		}
@@ -196,9 +197,15 @@ func (r *resolver) maintain(ctx context.Context) bool {
 				e.until = r.trust.local[k].Until
 				r.trust.Unlock()
 			}
-			if e.until > now && e.until <= now+30 {
+			// An upstream cache can return the same expiry until its own TTL runs out.
+			// Keep a short retry window only for recently demanded verified sets.
+			expired := r.archive[k] > now-30 && r.archive[k] <= now
+			if expired || e.until > now && e.until <= now+30 {
 				refresh = append(refresh, k)
-				x.retry = now + 15
+				x.retry = now + min(12, max(2, (e.until-now)/3))
+				if expired {
+					x.retry = now + 5
+				}
 				r.interests[k] = x
 			}
 		}
@@ -227,6 +234,9 @@ func (r *resolver) maintain(ctx context.Context) bool {
 		p, err := makeProof(ctx, n, t, func(ctx context.Context, name string, typ uint16) ([]byte, error) {
 			if r.cfg.local(name) != "" || r.cfg.excluded(name) {
 				return nil, invalid
+			}
+			if name != n || typ != t {
+				return r.material(ctx, name, typ)
 			}
 			raw, e := r.query(ctx, name, typ, true)
 			if e == nil && n == name && typ == t && r.cfg.Trust.PublishUnsigned {
@@ -258,7 +268,7 @@ func (r *resolver) maintain(ctx context.Context) bool {
 	return changed
 }
 func (m *mesh) maintenance(ctx context.Context) {
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
